@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.pyc
+__pycache__/
+.env
+.env.*
+!.env.example
+.freverse/
+dist/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm

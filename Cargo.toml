@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Static-first binary analysis and reverse engineering vertical for fcode"
+repository = "https://github.com/ftooling/freverse"
+rust-version = "1.90"
+
+[workspace.dependencies]
+freverse-core = { path = "crates/freverse-core" }
+freverse-mcp = { path = "crates/freverse-mcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+jiff = { version = "1", features = ["serde"] }
+goblin = { version = "0.10", default-features = false, features = [
+  "std",
+  "elf32",
+  "elf64",
+  "mach32",
+  "mach64",
+  "pe32",
+  "pe64",
+  "te",
+  "archive",
+  "endian_fd",
+] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rmcp = { version = "=3.14.0", default-features = false, features = [
+  "base64",
+  "macros",
+  "server",
+  "schemars",
+  "transport-async-rw",
+  "transport-io",
+] }
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tempfile = "3"
+toml = "0.9"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

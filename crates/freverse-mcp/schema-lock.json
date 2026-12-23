@@ -1,0 +1,15 @@
+{
+  "lock_version": 1,
+  "tools": {
+    "disasm_adapter": "bd9d127b7018677d56531ddf21853de28b5a8f9a50752587cadb618858ce664f",
+    "export_report": "0c2cc47392924adfedde47edfc5692dc5a2974830fb0d8bef1d97f7a481d0839",
+    "extract_strings": "dd91d319cf624babac1b22e3d586b87929b3e3fec8050dee05da12ae528eac27",
+    "inspect_binary": "5c8a641c8008aecab73168508541762997d2118cee4919cb1965906d075d2347",
+    "ledger_list_notes": "19d3ee69e6dfd1eb16065320abd383518cee94e8cbf01c319b79c14e35c82565",
+    "ledger_record_note": "278cb3e61b3726afc3107bd8c721130e3a087d8ced63a900705f92a71cdb83ae",
+    "list_imports_exports": "77e6de3ad3a43553982377d0a2f4ce26c130437dd69bb3a1913ed75283ae711b",
+    "list_sections": "f21352da9d64e10f80b2d5c724b261f59fab4e366815263d3d68e6f6d3ccea21",
+    "panel_snapshot": "bfaf132ffaafa1c4b03f316dd86414982bc56ebcfa5c3f65bab43fb81818176a",
+    "reverse_doctor": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa"
+  }
+}
