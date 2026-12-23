@@ -58,6 +58,9 @@ pub const MAX_IMPORTS: usize = 2048;
 pub const MAX_EXPORTS: usize = 2048;
 /// Maximum symbols retained in one report.
 pub const MAX_SYMBOLS: usize = 4096;
+/// The `UPX!` marker heuristic only scans the first 4 KiB so literals embedded
+/// in ordinary code or data sections do not trigger self false positives.
+pub const UPX_MARKER_SCAN_BYTES: usize = 4096;
 
 /// Binary analysis failures.
 #[derive(Debug, Error)]
@@ -624,6 +627,11 @@ fn mach_arch(cputype: u32, cpusubtype: u32) -> String {
     }
 }
 
+fn upx_marker_present(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(UPX_MARKER_SCAN_BYTES)];
+    prefix.windows(4).any(|window| window == b"UPX!")
+}
+
 fn section_packed(name: &str, size: u64, entropy: f64) -> bool {
     let lower = name.to_ascii_lowercase();
     let packer_name = ["upx", "aspack", "themida", "vmprotect", "mpress", ".packed"]
@@ -959,8 +967,8 @@ fn analyze_elf(
             }
         }
     }
-    if bytes.windows(4).any(|window| window == b"UPX!") {
-        packing_indicators.push("UPX! marker found in file bytes".to_string());
+    if upx_marker_present(bytes) {
+        packing_indicators.push("UPX! marker found in the first 4 KiB".to_string());
     }
 
     let mut warnings = Vec::new();
@@ -1150,8 +1158,8 @@ fn analyze_pe(
             ));
         }
     }
-    if bytes.windows(4).any(|window| window == b"UPX!") {
-        packing_indicators.push("UPX! marker found in file bytes".to_string());
+    if upx_marker_present(bytes) {
+        packing_indicators.push("UPX! marker found in the first 4 KiB".to_string());
     }
 
     BinaryReport {
@@ -1399,8 +1407,8 @@ fn analyze_macho(
             ));
         }
     }
-    if bytes.windows(4).any(|window| window == b"UPX!") {
-        packing_indicators.push("UPX! marker found in file bytes".to_string());
+    if upx_marker_present(bytes) {
+        packing_indicators.push("UPX! marker found in the first 4 KiB".to_string());
     }
 
     BinaryReport {
@@ -1776,6 +1784,17 @@ mod tests {
         let imports = imports_exports_view(&report, 4);
         assert!(imports.totals.imports > 0);
         assert!(imports.imports.len() <= 4);
+    }
+
+    #[test]
+    fn upx_marker_scan_is_bounded_to_the_header_prefix() {
+        assert!(upx_marker_present(b"UPX!packed-header"));
+        let mut early = vec![0u8; 64];
+        early[10..14].copy_from_slice(b"UPX!");
+        assert!(upx_marker_present(&early));
+        let mut late = vec![0u8; 8192];
+        late[UPX_MARKER_SCAN_BYTES..UPX_MARKER_SCAN_BYTES + 4].copy_from_slice(b"UPX!");
+        assert!(!upx_marker_present(&late));
     }
 
     #[test]

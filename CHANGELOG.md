@@ -10,7 +10,7 @@
     file magic, architecture, endianness, entry point, interpreter, soname and
     needed libraries;
   - sections with Shannon entropy, permission flags and packed/encrypted
-    suspicion plus `UPX!` byte-marker detection;
+    suspicion plus `UPX!` header-marker detection;
   - bounded imports/exports/symbols with explicit limits and truncation flags;
   - honest NX, PIE/ASLR, RELRO and stack-canary evidence;
   - bounded ASCII/UTF-16LE string extraction with offsets and per-string caps;

@@ -19,7 +19,7 @@ light ink `#4D7C0F` at 4.58:1 on Bone Light `#F4F5F7`).
   permission flags and Shannon entropy. Sections at or above 7.2 bits/byte
   (1024 bytes minimum) or with packer-style names (`UPX`, `ASPack`, `Themida`,
   `VMProtect`, `.packed`) are flagged as packed/encrypted suspicion, together
-  with `UPX!` byte-marker detection.
+  with `UPX!` marker detection in the first 4 KiB.
 - **Imports, exports and symbols**: bounded inventories for `dynsym`, `symtab`,
   PE imports/exports and Mach-O symbols, imports, exports and export trie, with
   explicit budgets (512 sections, 2048 imports, 2048 exports, 4096 symbols) and
