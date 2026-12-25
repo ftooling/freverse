@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Furkan Köykıran
+inheritance: true
+
+reviews:
+  tools:
+    clippy:
+      enabled: false
+    osvScanner:
+      enabled: true
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: |
+        Enforce strict static-only, fail-closed analysis: never execute analyzed target binaries.
+        Require panic-free parsing on untrusted binary inputs (no unguarded `.unwrap()`/`.expect()` on external bytes or bounds).
+        Ensure SQLite ledgers use WAL mode and `synchronous=NORMAL`, enforce MCP path-jail validation, and use `jiff` for date/time work.
+    - path: "plugin/**"
+      instructions: |
+        Keep MCP manifests, tool descriptions, and plugin metadata truthful and aligned with the actual CLI/MCP binary contract.
