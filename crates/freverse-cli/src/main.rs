@@ -689,6 +689,7 @@ fn cmd_notes(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
     let mut path_arg = None;
     let mut sha256 = None;
+    let mut latest_arg = false;
     let mut format_arg = "markdown".to_string();
     let mut ledger_arg = None;
     let mut out_arg = None;
@@ -697,6 +698,7 @@ fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
         match args[index].as_str() {
             "--path" => path_arg = Some(PathBuf::from(value_after(args, &mut index, "--path")?)),
             "--sha256" => sha256 = Some(value_after(args, &mut index, "--sha256")?),
+            "--latest" => latest_arg = true,
             "--format" => format_arg = value_after(args, &mut index, "--format")?,
             "--ledger" => {
                 ledger_arg = Some(PathBuf::from(value_after(args, &mut index, "--ledger")?))
@@ -704,7 +706,7 @@ fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
             "--out" => out_arg = Some(PathBuf::from(value_after(args, &mut index, "--out")?)),
             "-h" | "--help" => {
                 println!(
-                    "USAGE: freverse report [--path <binary> | --sha256 <hex>] [--format markdown|json] [--ledger <path>] [--out <file>]"
+                    "USAGE: freverse report [--path <binary> | --sha256 <hex> | --latest] [--format markdown|json] [--ledger <path>] [--out <file>]"
                 );
                 return Ok(ExitCode::SUCCESS);
             }
@@ -712,8 +714,10 @@ fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
         }
         index += 1;
     }
-    if path_arg.is_some() == sha256.is_some() {
-        return Err("report requires exactly one of --path or --sha256".to_string());
+    let selector_count =
+        usize::from(path_arg.is_some()) + usize::from(sha256.is_some()) + usize::from(latest_arg);
+    if selector_count > 1 {
+        return Err("report accepts at most one of --path, --sha256, or --latest".to_string());
     }
     let format = ReportFormat::parse(&format_arg)?;
     let mut ledger =
@@ -726,8 +730,17 @@ fn cmd_report(args: &[String]) -> Result<ExitCode, String> {
             .record_target(&report, name, Some(&path_hint))
             .map_err(|error| error.to_string())?;
         report.sha256
+    } else if let Some(sha) = sha256 {
+        sha
     } else {
-        sha256.ok_or_else(|| "missing target".to_string())?
+        ledger
+            .latest_target()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                "no analyzed targets in ledger; pass --path <binary> or run `freverse inspect` first"
+                    .to_string()
+            })?
+            .sha256
     };
     let exported =
         export_report(&ledger, &target_sha, format).map_err(|error| error.to_string())?;
