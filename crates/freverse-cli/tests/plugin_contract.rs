@@ -486,3 +486,36 @@ fn docs_and_mcp_panel_schema_stay_in_lockstep() {
         "panel_snapshot must reject unknown arguments"
     );
 }
+
+#[test]
+fn export_report_plugin_command_supports_latest_selector() {
+    let manifest: Toml = toml::from_str(PLUGIN_TOML).expect("plugin manifest parses");
+    let commands = array(&manifest, "commands", "root");
+    let export_cmd = commands
+        .iter()
+        .find(|cmd| text(cmd, "name", "command") == "export-report")
+        .expect("export-report command");
+    let mut args: Vec<String> = array(export_cmd, "args", "export-report")
+        .iter()
+        .map(|val| val.as_str().expect("string arg").to_string())
+        .collect();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger_path = dir.path().join("ledger.sqlite");
+    args.push("--ledger".to_string());
+    args.push(ledger_path.to_string_lossy().into_owned());
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_freverse"))
+        .args(&args)
+        .output()
+        .expect("run freverse export-report");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no analyzed targets in ledger"),
+        "expected empty-ledger error, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("requires exactly one of --path or --sha256"),
+        "must not reject missing --path/--sha256: {stderr}"
+    );
+}

@@ -62,7 +62,7 @@ args = ["doctor", "--json"]
 name = "export-report"
 description = "Export the deterministic Markdown analysis report for the latest target"
 executable = "freverse"
-args = ["report", "--format", "markdown"]
+args = ["report", "--latest", "--format", "markdown"]
 
 [[commands]]
 name = "list-notes"

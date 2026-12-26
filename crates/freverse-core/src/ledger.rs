@@ -377,8 +377,17 @@ impl Ledger {
             std::fs::create_dir_all(parent)?;
         }
         let connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute_batch(SCHEMA)?;
+        connection.busy_timeout(Duration::from_secs(30))?;
+        let journal_mode: String =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let _: String =
+                connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        }
+        connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        tx.commit()?;
         Ok(Self {
             connection,
             sqlite_path: path.to_path_buf(),
@@ -903,5 +912,27 @@ mod tests {
         assert!(bad_limit.is_err());
         let bad_kind = NoteKind::parse("rumor");
         assert!(bad_kind.is_err());
+    }
+
+    #[test]
+    fn wal_mode_supports_concurrent_reader_and_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ledger.sqlite");
+        let mut writer = Ledger::open(&db).expect("writer open");
+        let reader = Ledger::open(&db).expect("reader open");
+        let mode: String = writer
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        let report = sample_report();
+        writer
+            .record_target(&report, Some("sample.bin"), None)
+            .expect("write while reader open");
+        let fetched = reader.latest_target().expect("read while writer open");
+        assert_eq!(
+            fetched.map(|target| target.sha256),
+            Some(report.sha256.clone())
+        );
     }
 }
