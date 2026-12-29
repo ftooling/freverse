@@ -741,6 +741,64 @@ fn select_lines(tool: &str, stdout: &str, max_instructions: usize) -> (Vec<Strin
     (selected, total)
 }
 
+/// Render a path for the command line of an external tool.
+///
+/// The rendered operand is absolute whenever possible and never starts
+/// with `-`, so a file named like an option (a file literally called
+/// `--help`, for example) cannot be reinterpreted as one by `objdump`,
+/// `r2` or `rizin`; an absolute path never begins with `-` on any platform.
+///
+/// On Windows, `std::fs::canonicalize` yields verbatim paths (`\\?\C:\...`
+/// or `\\?\UNC\server\share\...`); classic PE tools such as `objdump` cannot
+/// open them and mangle them on the way. Convert verbatim *drive* paths
+/// (`\\?\X:\...`) and verbatim *UNC* paths (`\\?\UNC\server\share\...`)
+/// back to their classic form; the `UNC` namespace and the drive letter are
+/// matched without regard to case. Other verbatim namespaces, such as
+/// `\\?\Volume{GUID}\...` or `\\?\GlobalRoot\...`, have no equivalent
+/// classic spelling, so they stay verbatim rather than degrading into a
+/// relative path. Only the textual representation changes, never the file.
+fn tool_path_string(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'\\' {
+                return format!(r"\\{}", &rest[4..]);
+            }
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return rest.to_owned();
+            }
+            return raw.into_owned();
+        }
+        finish_tool_path(raw.into_owned(), path)
+    }
+    #[cfg(not(windows))]
+    {
+        finish_tool_path(path.to_string_lossy().into_owned(), path)
+    }
+}
+
+/// Anchor a rendered tool operand so it can never parse as an option.
+///
+/// Absolute spellings already start with `/`, a drive letter or `\\`.
+/// Relative ones that start with `-` (a file named `--help`) are resolved
+/// against the process working directory, which the tool inherits; when no
+/// working directory is available the operand is anchored at `.` instead.
+fn finish_tool_path(rendered: String, path: &Path) -> String {
+    if !rendered.starts_with('-') {
+        return rendered;
+    }
+    match std::path::absolute(path) {
+        Ok(absolute) => absolute.to_string_lossy().into_owned(),
+        Err(_) => format!(".{}{rendered}", std::path::MAIN_SEPARATOR),
+    }
+}
+
 /// Run the static disassembly adapter using an explicit `PATH` override.
 ///
 /// # Errors
@@ -765,7 +823,7 @@ pub fn disasm_adapter_with_path(
         None => None,
     };
     let (tool, executable_path, executable_name) = choose_tool(&options.tool, path_env)?;
-    let path_string = path.to_string_lossy().to_string();
+    let path_string = tool_path_string(path);
     let argv: Vec<String> = match tool.as_str() {
         "objdump" => match &symbol {
             Some(symbol) => vec![format!("--disassemble={symbol}"), path_string],
@@ -999,6 +1057,90 @@ mod tests {
         )
         .expect_err("bad cap");
         assert_eq!(error.code(), "invalid_arguments");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_tool_path_strings_drop_the_verbatim_prefix() {
+        assert_eq!(
+            tool_path_string(Path::new(r"\\?\C:\ws\freverse-bin")),
+            r"C:\ws\freverse-bin"
+        );
+        assert_eq!(
+            tool_path_string(Path::new(r"\\?\c:\ws\freverse-bin")),
+            r"c:\ws\freverse-bin"
+        );
+        assert_eq!(
+            tool_path_string(Path::new(r"\\?\UNC\server\share\a.bin")),
+            r"\\server\share\a.bin"
+        );
+        assert_eq!(
+            tool_path_string(Path::new(r"\\?\unc\server\share\a.bin")),
+            r"\\server\share\a.bin"
+        );
+        assert_eq!(
+            tool_path_string(Path::new(r"C:\ws\freverse-bin")),
+            r"C:\ws\freverse-bin"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_tool_path_strings_keep_other_verbatim_namespaces() {
+        // `\\?\Volume{GUID}\...` and `\\?\GlobalRoot\...` have no classic
+        // equivalent; stripping the prefix would degrade them to relative
+        // paths that resolve against an arbitrary directory.
+        assert_eq!(
+            tool_path_string(Path::new(
+                r"\\?\Volume{f32ee570-0000-0000-0000-100000000000}\a.exe"
+            )),
+            r"\\?\Volume{f32ee570-0000-0000-0000-100000000000}\a.exe"
+        );
+        assert_eq!(
+            tool_path_string(Path::new(r"\\?\GlobalRoot\Device\Harddisk0\a.exe")),
+            r"\\?\GlobalRoot\Device\Harddisk0\a.exe"
+        );
+    }
+
+    #[test]
+    fn tool_path_strings_never_look_like_options() {
+        // A file literally named `--help` must reach the tool as a plain
+        // operand: an absolute spelling, or failing that anchored at `.`.
+        let rendered = tool_path_string(Path::new("--help"));
+        assert!(!rendered.starts_with('-'), "{rendered}");
+        assert!(rendered.ends_with("--help"), "{rendered}");
+    }
+
+    #[test]
+    fn disasm_adapter_disassembles_a_file_named_like_an_option() {
+        if find_on_path("objdump").is_none() {
+            return;
+        }
+        // Copy the (native, disassemblable) test binary to a sibling file
+        // named `--help` and disassemble it by that bare name. Unanchored,
+        // objdump would print its own help (exit 0) instead of disassembling.
+        let dash_name = Path::new("--help");
+        std::fs::copy(std::env::current_exe().expect("current exe"), dash_name).expect("copy");
+        let result = disasm_adapter(
+            dash_name,
+            &DisasmOptions {
+                tool: "auto".to_string(),
+                symbol: None,
+                max_instructions: 5,
+            },
+        );
+        std::fs::remove_file(dash_name).expect("cleanup");
+        let report = result.expect("objdump disassembles a file named --help");
+        assert_eq!(report.tool, "objdump");
+        assert!(!report.lines.is_empty());
+        assert!(
+            report
+                .argv
+                .last()
+                .is_some_and(|operand| !operand.starts_with('-')),
+            "{:?}",
+            report.argv
+        );
     }
 
     #[test]

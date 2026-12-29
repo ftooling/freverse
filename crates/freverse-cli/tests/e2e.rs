@@ -3,8 +3,9 @@
 
 //! End-to-end verification for the real `freverse` and `freverse-mcp` binaries.
 //!
-//! The test copies the freshly compiled `freverse` ELF binary into a temporary
-//! workspace and exercises static ELF inspection, sections/entropy, strings,
+//! The test copies the freshly compiled native `freverse` binary (ELF on
+//! Linux, PE on Windows, Mach-O on macOS) into a temporary
+//! workspace and exercises static binary inspection, sections/entropy, strings,
 //! ledger notes and hypotheses, deterministic reports, all four panels, the
 //! static-only boundary and real MCP stdio JSON-RPC calls.
 
@@ -24,21 +25,34 @@ fn cli_binary() -> PathBuf {
 }
 
 fn mcp_binary() -> PathBuf {
+    let file_name = format!("freverse-mcp{}", std::env::consts::EXE_SUFFIX);
     let current = std::env::current_exe().expect("current exe");
     for ancestor in current.ancestors() {
-        let candidate = ancestor.join("freverse-mcp");
+        let candidate = ancestor.join(&file_name);
         if candidate.is_file() {
             return candidate;
         }
     }
-    let manifest_candidate =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/freverse-mcp");
+    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug")
+        .join(&file_name);
     assert!(
         manifest_candidate.is_file(),
         "freverse-mcp binary not found near {}; run `cargo build --workspace --bins`",
         current.display()
     );
     manifest_candidate
+}
+
+/// The object format the freshly compiled host binaries have on this platform.
+fn native_format() -> &'static str {
+    if cfg!(windows) {
+        "pe32+"
+    } else if cfg!(target_os = "macos") {
+        "macho64"
+    } else {
+        "elf64"
+    }
 }
 
 fn run_cli(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Output {
@@ -313,8 +327,10 @@ fn freverse_cli_and_mcp_end_to_end() {
     let target_sha = inspect["sha256"].as_str().expect("sha256").to_string();
     assert_eq!(target_sha.len(), 64);
     assert!(target_sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    assert_eq!(inspect["format"], "elf64");
-    assert_eq!(inspect["arch"], "x86_64");
+    assert_eq!(inspect["format"], native_format());
+    // The analyzer normalizes the host architecture to the same names Rust
+    // itself uses, so Apple Silicon reports "aarch64", not "x86_64".
+    assert_eq!(inspect["arch"], std::env::consts::ARCH);
     assert_eq!(inspect["endianness"], "little");
     assert!(inspect["size"].as_u64().expect("size") > 0);
     assert!(inspect["entry_point"].is_number());
@@ -379,11 +395,31 @@ fn freverse_cli_and_mcp_end_to_end() {
     assert!(imports["totals"]["imports"].as_u64().expect("imports") > 0);
     assert_eq!(imports["imports"].as_array().expect("imports").len(), 4);
     assert_eq!(imports["truncated"]["imports"], true);
-    assert!(
-        imports["functions"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-    );
+    // `functions` holds functions the file defines. A Rust executable exposes
+    // those through local symbol tables on ELF only; on PE the reliable
+    // inventory is the import table with its known system DLLs.
+    if native_format() == "elf64" {
+        assert!(
+            imports["functions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+    }
+    if native_format() == "pe32+" {
+        let all_imports = parse_json_stdout(&run_cli(
+            &["imports", binary_name, "--json", "--limit", "2000"],
+            &workspace,
+            &[],
+        ));
+        let rows = all_imports["imports"].as_array().expect("imports");
+        assert!(!rows.is_empty(), "a PE executable imports system DLLs");
+        assert!(
+            rows.iter().any(|row| row["library"]
+                .as_str()
+                .is_some_and(|dll| dll.eq_ignore_ascii_case("kernel32.dll"))),
+            "PE imports must include kernel32.dll"
+        );
+    }
 
     let strings = parse_json_stdout(&run_cli(
         &[
@@ -736,7 +772,7 @@ fn freverse_cli_and_mcp_end_to_end() {
 
     let (is_error, inspected) = rpc.call("inspect_binary", json!({"path": binary_name}));
     assert!(!is_error, "{inspected}");
-    assert_eq!(inspected["format"], "elf64");
+    assert_eq!(inspected["format"], native_format());
     assert_eq!(inspected["sha256"], target_sha.as_str());
     assert_eq!(inspected["ledger"]["analysis_count"], 4);
     assert_eq!(inspected["ledger"]["created"], false);
@@ -753,11 +789,30 @@ fn freverse_cli_and_mcp_end_to_end() {
     let (is_error, imports_view) = rpc.call("list_imports_exports", json!({"path": binary_name}));
     assert!(!is_error, "{imports_view}");
     assert!(imports_view["totals"]["imports"].as_u64().expect("imports") > 0);
-    assert!(
-        imports_view["functions"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-    );
+    // Same rule as the CLI view above: defined functions are exposed via
+    // local symbols on ELF only; PE answers with imports and known DLLs.
+    if native_format() == "elf64" {
+        assert!(
+            imports_view["functions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+    }
+    if native_format() == "pe32+" {
+        let (is_error, all_imports) = rpc.call(
+            "list_imports_exports",
+            json!({"path": binary_name, "limit": 2000}),
+        );
+        assert!(!is_error, "{all_imports}");
+        let rows = all_imports["imports"].as_array().expect("imports");
+        assert!(!rows.is_empty(), "a PE executable imports system DLLs");
+        assert!(
+            rows.iter().any(|row| row["library"]
+                .as_str()
+                .is_some_and(|dll| dll.eq_ignore_ascii_case("kernel32.dll"))),
+            "PE imports must include kernel32.dll"
+        );
+    }
 
     let (is_error, mcp_strings) = rpc.call(
         "extract_strings",
@@ -837,6 +892,37 @@ fn freverse_cli_and_mcp_end_to_end() {
         );
         assert!(is_error, "{symlink_escape}");
         assert_eq!(symlink_escape["error"]["code"], "path_outside_workspace");
+        assert_eq!(
+            std::fs::read_to_string(&outside_target).expect("outside read"),
+            "untouched"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // A directory junction (`mklink /J`, no privileges needed) resolves
+        // outside the workspace without being a symbolic link, so the
+        // per-directory containment check must reject the escape.
+        let outside_dir = temp.path().join("outside-junction");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        let outside_target = outside_dir.join("outside-report.md");
+        std::fs::write(&outside_target, "untouched").expect("outside");
+        let junction = workspace.join("junction");
+        let linked = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("mklink /J");
+        assert!(linked.success(), "directory junction must be created");
+        let (is_error, junction_escape) = rpc.call(
+            "export_report",
+            json!({"sha256": target_sha.as_str(), "format": "markdown", "out": "junction/outside-report.md"}),
+        );
+        assert!(is_error, "{junction_escape}");
+        assert_eq!(junction_escape["error"]["code"], "path_outside_workspace");
         assert_eq!(
             std::fs::read_to_string(&outside_target).expect("outside read"),
             "untouched"
