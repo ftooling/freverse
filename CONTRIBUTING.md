@@ -2,6 +2,11 @@
 
 Thanks for improving `freverse`.
 
+The shared way of working (issues, `/assign` and `/unassign`, pull requests,
+review and merge) is defined once in the organization
+[CONTRIBUTING.md](https://github.com/ftooling/.github/blob/main/CONTRIBUTING.md).
+This file holds only the technical rules for `freverse`.
+
 ## Development checks
 
 ```bash
@@ -38,7 +43,6 @@ parallel memory pressure low. You can override it in the environment.
 - MCP artifact paths stay inside the workspace root; report writes reject
   traversal and symlinks.
 - No em-dash characters (U+2014) in source, docs, comments or commits.
-- Commit identity is a human author; no AI or bot trailers.
 - New behaviour needs a test. Security-relevant changes need a negative test
   proving the fail-closed path.
 
