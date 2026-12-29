@@ -3,8 +3,9 @@
 
 //! End-to-end verification for the real `freverse` and `freverse-mcp` binaries.
 //!
-//! The test copies the freshly compiled `freverse` ELF binary into a temporary
-//! workspace and exercises static ELF inspection, sections/entropy, strings,
+//! The test copies the freshly compiled native `freverse` binary (ELF on
+//! Linux, PE on Windows, Mach-O on macOS) into a temporary
+//! workspace and exercises static binary inspection, sections/entropy, strings,
 //! ledger notes and hypotheses, deterministic reports, all four panels, the
 //! static-only boundary and real MCP stdio JSON-RPC calls.
 
@@ -24,21 +25,34 @@ fn cli_binary() -> PathBuf {
 }
 
 fn mcp_binary() -> PathBuf {
+    let file_name = format!("freverse-mcp{}", std::env::consts::EXE_SUFFIX);
     let current = std::env::current_exe().expect("current exe");
     for ancestor in current.ancestors() {
-        let candidate = ancestor.join("freverse-mcp");
+        let candidate = ancestor.join(&file_name);
         if candidate.is_file() {
             return candidate;
         }
     }
-    let manifest_candidate =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/freverse-mcp");
+    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug")
+        .join(&file_name);
     assert!(
         manifest_candidate.is_file(),
         "freverse-mcp binary not found near {}; run `cargo build --workspace --bins`",
         current.display()
     );
     manifest_candidate
+}
+
+/// The object format the freshly compiled host binaries have on this platform.
+fn native_format() -> &'static str {
+    if cfg!(windows) {
+        "pe32+"
+    } else if cfg!(target_os = "macos") {
+        "macho64"
+    } else {
+        "elf64"
+    }
 }
 
 fn run_cli(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Output {
@@ -313,7 +327,7 @@ fn freverse_cli_and_mcp_end_to_end() {
     let target_sha = inspect["sha256"].as_str().expect("sha256").to_string();
     assert_eq!(target_sha.len(), 64);
     assert!(target_sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    assert_eq!(inspect["format"], "elf64");
+    assert_eq!(inspect["format"], native_format());
     assert_eq!(inspect["arch"], "x86_64");
     assert_eq!(inspect["endianness"], "little");
     assert!(inspect["size"].as_u64().expect("size") > 0);
@@ -736,7 +750,7 @@ fn freverse_cli_and_mcp_end_to_end() {
 
     let (is_error, inspected) = rpc.call("inspect_binary", json!({"path": binary_name}));
     assert!(!is_error, "{inspected}");
-    assert_eq!(inspected["format"], "elf64");
+    assert_eq!(inspected["format"], native_format());
     assert_eq!(inspected["sha256"], target_sha.as_str());
     assert_eq!(inspected["ledger"]["analysis_count"], 4);
     assert_eq!(inspected["ledger"]["created"], false);

@@ -1763,21 +1763,66 @@ mod tests {
     }
 
     #[test]
-    fn analyzes_current_test_binary_as_real_elf() {
+    fn analyzes_current_test_binary_in_host_format() {
+        // The test program is ELF on Linux, PE on Windows and Mach-O on macOS;
+        // each branch asserts what the analyzer must report for that format.
         let path = std::env::current_exe().expect("current exe");
-        let report = analyze_file(&path).expect("test binary is ELF");
-        assert!(report.format.starts_with("elf"));
+        let report = analyze_file(&path).expect("test binary is a native executable");
         assert!(report.sha256.len() == 64);
         assert!(!report.sections.is_empty());
-        assert!(report.mitigations.nx.status != MitigationStatus::Unknown);
-        assert!(report.mitigations.relro.status != RelroStatus::Unknown);
-        assert!(!report.imports.is_empty(), "dynamically linked ELF imports");
-        assert!(
-            report
-                .sections
-                .iter()
-                .any(|section| section.name == ".text" && section.executable)
-        );
+        if cfg!(windows) {
+            assert_eq!(report.format, "pe32+");
+            assert_eq!(report.kind, "executable");
+            assert_eq!(report.endianness, "little");
+            assert!(report.entry_point.is_some());
+            assert_eq!(report.mitigations.nx.status, MitigationStatus::Enabled);
+            assert_eq!(
+                report.mitigations.pie_aslr.status,
+                MitigationStatus::Enabled,
+                "Rust links PE executables with NX_COMPAT and DYNAMIC_BASE"
+            );
+            assert_eq!(report.mitigations.relro.status, RelroStatus::NotApplicable);
+            assert!(
+                !report.imports.is_empty(),
+                "PE test binary imports system DLLs"
+            );
+            assert!(
+                report
+                    .sections
+                    .iter()
+                    .any(|section| section.name == ".text" && section.executable)
+            );
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(report.format, "macho64");
+            assert_eq!(report.kind, "executable");
+            assert_eq!(
+                report.mitigations.pie_aslr.status,
+                MitigationStatus::Enabled,
+                "Rust links Mach-O executables position independent (MH_PIE)"
+            );
+            assert_eq!(report.mitigations.relro.status, RelroStatus::NotApplicable);
+            assert!(
+                !report.imports.is_empty(),
+                "Mach-O test binary imports system dylibs"
+            );
+            assert!(
+                report
+                    .sections
+                    .iter()
+                    .any(|section| section.name == "__text" && section.executable)
+            );
+        } else {
+            assert!(report.format.starts_with("elf"));
+            assert!(report.mitigations.nx.status != MitigationStatus::Unknown);
+            assert!(report.mitigations.relro.status != RelroStatus::Unknown);
+            assert!(!report.imports.is_empty(), "dynamically linked ELF imports");
+            assert!(
+                report
+                    .sections
+                    .iter()
+                    .any(|section| section.name == ".text" && section.executable)
+            );
+        }
         let view = sections_view(&report, 3);
         assert_eq!(view.sections.len().min(3), view.returned);
         assert_eq!(view.total, report.sections.len());
