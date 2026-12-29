@@ -755,7 +755,7 @@ fn tool_path_string(path: &Path) -> String {
             return format!(r"\\{rest}");
         }
         if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            return rest.into_owned();
+            return rest.to_owned();
         }
         raw.into_owned()
     }
