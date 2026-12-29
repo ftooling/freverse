@@ -328,7 +328,9 @@ fn freverse_cli_and_mcp_end_to_end() {
     assert_eq!(target_sha.len(), 64);
     assert!(target_sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(inspect["format"], native_format());
-    assert_eq!(inspect["arch"], "x86_64");
+    // The analyzer normalizes the host architecture to the same names Rust
+    // itself uses, so Apple Silicon reports "aarch64", not "x86_64".
+    assert_eq!(inspect["arch"], std::env::consts::ARCH);
     assert_eq!(inspect["endianness"], "little");
     assert!(inspect["size"].as_u64().expect("size") > 0);
     assert!(inspect["entry_point"].is_number());
@@ -393,11 +395,31 @@ fn freverse_cli_and_mcp_end_to_end() {
     assert!(imports["totals"]["imports"].as_u64().expect("imports") > 0);
     assert_eq!(imports["imports"].as_array().expect("imports").len(), 4);
     assert_eq!(imports["truncated"]["imports"], true);
-    assert!(
-        imports["functions"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-    );
+    // `functions` holds functions the file defines. A Rust executable exposes
+    // those through local symbol tables on ELF only; on PE the reliable
+    // inventory is the import table with its known system DLLs.
+    if native_format() == "elf64" {
+        assert!(
+            imports["functions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+    }
+    if native_format() == "pe32+" {
+        let all_imports = parse_json_stdout(&run_cli(
+            &["imports", binary_name, "--json", "--limit", "2000"],
+            &workspace,
+            &[],
+        ));
+        let rows = all_imports["imports"].as_array().expect("imports");
+        assert!(!rows.is_empty(), "a PE executable imports system DLLs");
+        assert!(
+            rows.iter().any(|row| row["library"]
+                .as_str()
+                .is_some_and(|dll| dll.eq_ignore_ascii_case("kernel32.dll"))),
+            "PE imports must include kernel32.dll"
+        );
+    }
 
     let strings = parse_json_stdout(&run_cli(
         &[
@@ -767,11 +789,30 @@ fn freverse_cli_and_mcp_end_to_end() {
     let (is_error, imports_view) = rpc.call("list_imports_exports", json!({"path": binary_name}));
     assert!(!is_error, "{imports_view}");
     assert!(imports_view["totals"]["imports"].as_u64().expect("imports") > 0);
-    assert!(
-        imports_view["functions"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-    );
+    // Same rule as the CLI view above: defined functions are exposed via
+    // local symbols on ELF only; PE answers with imports and known DLLs.
+    if native_format() == "elf64" {
+        assert!(
+            imports_view["functions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+    }
+    if native_format() == "pe32+" {
+        let (is_error, all_imports) = rpc.call(
+            "list_imports_exports",
+            json!({"path": binary_name, "limit": 2000}),
+        );
+        assert!(!is_error, "{all_imports}");
+        let rows = all_imports["imports"].as_array().expect("imports");
+        assert!(!rows.is_empty(), "a PE executable imports system DLLs");
+        assert!(
+            rows.iter().any(|row| row["library"]
+                .as_str()
+                .is_some_and(|dll| dll.eq_ignore_ascii_case("kernel32.dll"))),
+            "PE imports must include kernel32.dll"
+        );
+    }
 
     let (is_error, mcp_strings) = rpc.call(
         "extract_strings",
@@ -851,6 +892,37 @@ fn freverse_cli_and_mcp_end_to_end() {
         );
         assert!(is_error, "{symlink_escape}");
         assert_eq!(symlink_escape["error"]["code"], "path_outside_workspace");
+        assert_eq!(
+            std::fs::read_to_string(&outside_target).expect("outside read"),
+            "untouched"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // A directory junction (`mklink /J`, no privileges needed) resolves
+        // outside the workspace without being a symbolic link, so the
+        // per-directory containment check must reject the escape.
+        let outside_dir = temp.path().join("outside-junction");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        let outside_target = outside_dir.join("outside-report.md");
+        std::fs::write(&outside_target, "untouched").expect("outside");
+        let junction = workspace.join("junction");
+        let linked = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("mklink /J");
+        assert!(linked.success(), "directory junction must be created");
+        let (is_error, junction_escape) = rpc.call(
+            "export_report",
+            json!({"sha256": target_sha.as_str(), "format": "markdown", "out": "junction/outside-report.md"}),
+        );
+        assert!(is_error, "{junction_escape}");
+        assert_eq!(junction_escape["error"]["code"], "path_outside_workspace");
         assert_eq!(
             std::fs::read_to_string(&outside_target).expect("outside read"),
             "untouched"
