@@ -1567,6 +1567,12 @@ pub fn imports_exports_view(report: &BinaryReport, limit: usize) -> ImportsExpor
             functions.push(export.clone());
         }
     }
+    if functions.is_empty() {
+        // PE executables and Mach-O binaries carry no local function symbol
+        // table, so the imported functions are the only function inventory,
+        // exactly as the ledger records them (symbols + exports + imports).
+        functions.extend(report.imports.iter().take(limit).cloned());
+    }
     ImportsExportsView {
         sha256: report.sha256.clone(),
         format: report.format.clone(),
@@ -1760,6 +1766,27 @@ mod tests {
                 .any(|section| section.name == "__text")
         );
         assert_eq!(report.entry_point, Some(0x1_0000_0400));
+    }
+
+    #[test]
+    fn functions_view_falls_back_to_imports_without_a_symbol_table() {
+        // A PE executable has no local symbol table and a test-sized exe has
+        // no exports; imported functions are then the function inventory.
+        let mut report = analyze_bytes(&minimal_pe_fixture()).expect("pe parses");
+        report.symbols.clear();
+        report.exports.clear();
+        report.imports = vec![SymbolInfo {
+            name: "GetLastError".to_string(),
+            address: Some(0x1_0000_1000),
+            size: None,
+            kind: "import".to_string(),
+            binding: "external".to_string(),
+            source: "pe_import".to_string(),
+            library: Some("kernel32.dll".to_string()),
+        }];
+        let view = imports_exports_view(&report, 10);
+        assert_eq!(view.functions.len(), 1);
+        assert_eq!(view.functions[0].name, "GetLastError");
     }
 
     #[test]
