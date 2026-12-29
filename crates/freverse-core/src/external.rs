@@ -741,6 +741,30 @@ fn select_lines(tool: &str, stdout: &str, max_instructions: usize) -> (Vec<Strin
     (selected, total)
 }
 
+/// Render a path for the command line of an external tool.
+///
+/// On Windows, `std::fs::canonicalize` yields verbatim paths (`\\?\C:\...`
+/// or `\\?\UNC\server\share\...`); classic PE tools such as `objdump` cannot
+/// open them and mangle them on the way. Convert back to the classic form.
+/// The path itself is unchanged, only its textual representation.
+fn tool_path_string(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return rest.into_owned();
+        }
+        raw.into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 /// Run the static disassembly adapter using an explicit `PATH` override.
 ///
 /// # Errors
@@ -765,7 +789,7 @@ pub fn disasm_adapter_with_path(
         None => None,
     };
     let (tool, executable_path, executable_name) = choose_tool(&options.tool, path_env)?;
-    let path_string = path.to_string_lossy().to_string();
+    let path_string = tool_path_string(path);
     let argv: Vec<String> = match tool.as_str() {
         "objdump" => match &symbol {
             Some(symbol) => vec![format!("--disassemble={symbol}"), path_string],
@@ -999,6 +1023,23 @@ mod tests {
         )
         .expect_err("bad cap");
         assert_eq!(error.code(), "invalid_arguments");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_tool_path_strings_drop_the_verbatim_prefix() {
+        assert_eq!(
+            tool_path_string(Path::new(r"\\?\C:\ws\freverse-bin")),
+            r"C:\ws\freverse-bin"
+        );
+        assert_eq!(
+            tool_path_string(Path::new(r"\\?\UNC\server\share\a.bin")),
+            r"\\server\share\a.bin"
+        );
+        assert_eq!(
+            tool_path_string(Path::new(r"C:\ws\freverse-bin")),
+            r"C:\ws\freverse-bin"
+        );
     }
 
     #[test]
