@@ -32,10 +32,20 @@ light ink `#4D7C0F` at 4.58:1 on Bone Light `#F4F5F7`).
 - **Bounded string extraction**: ASCII and UTF-16LE runs with byte offsets,
   `min_len` 4..=64, explicit `limit` up to 5000, a 1024-character per-string cap
   and a 256 MiB input cap. Strings are inert evidence, never instructions.
+- **Normalized multi-target envelope** (report schema v2): every report carries
+  a `target_kind` (`native`, `web_bundle`, `wasm`, `android`, `ios`, `unknown`),
+  per-kind `target_metadata` and `provenance`, while keeping the flat
+  ELF/PE/Mach-O fields. Schema v1 JSON still deserializes via defaults to
+  `native`. Only native binaries are deeply parsed in M0; other kinds are
+  static-only normalized labels and metadata containers.
 - **SQLite evidence ledger** (`.freverse/ledger.sqlite`): analyzed targets
-  deduplicated by SHA-256 with `analysis_count`, function/symbol inventory,
-  operator notes and hypotheses (confidence and status). Re-analyzing a target
-  updates the record instead of duplicating it.
+  deduplicated by SHA-256 with `analysis_count`, normalized `target_kind` and
+  metadata, function/symbol inventory, operator notes and hypotheses
+  (confidence and status). Re-analyzing a target updates the record instead of
+  duplicating it. Opening a schema v1 ledger migrates it in place: columns and
+  `idx_targets_kind` are added, metadata is backfilled from stored summaries,
+  and existing rows and counts are preserved. `freverse targets --kind <kind>`
+  lists deduplicated targets.
 - **Honest external tool adapters**: `reverse_doctor` probes `objdump`,
   `readelf`, `nm`, `strings`, `radare2`/`r2`, `rizin`/`rz-bin` and `ghidra`
   (`PATH` or `GHIDRA_HOME/support/analyzeHeadless`) and reports real versions.
@@ -46,8 +56,9 @@ light ink `#4D7C0F` at 4.58:1 on Bone Light `#F4F5F7`).
 - **Static-only safety boundary**: M0 never executes, debugs or emulates an
   analyzed artifact. `dynamic_execution.status` is `disabled`, any dynamic
   request fails closed with `dynamic_disabled`, and no dynamic tool is
-  exposed over MCP or the plugin pack.
-- **Native MCP server** (`freverse-mcp`): ten typed tools with a SHA-256
+  exposed over MCP or the plugin pack. Non-native target kinds never introduce
+  execute, install, emulate or debug paths.
+- **Native MCP server** (`freverse-mcp`): eleven typed tools with a SHA-256
   `schema-lock.json`, `additionalProperties: false` enforced at runtime,
   workspace-confined paths and symlink-refusing report writes.
 - **`fcode` plugin pack** (`plugin/fcode-plugin.toml`): `/reverse` and
@@ -72,10 +83,11 @@ cargo build --workspace --bins
 ./target/debug/freverse strings ./target/debug/freverse --min-len 6 --limit 20
 ./target/debug/freverse disasm ./target/debug/freverse --max-instructions 20
 
-# 4. Ledger notes and hypotheses
+# 4. Ledger notes, hypotheses and targets
 ./target/debug/freverse note --kind note --title "Entry wrapper" \
   --body "Entry reaches runtime init before user code" --sha256 <target-sha>
 ./target/debug/freverse notes --json
+./target/debug/freverse targets --kind native --json
 
 # 5. Deterministic reports
 ./target/debug/freverse report --sha256 <target-sha> --format markdown
@@ -103,12 +115,16 @@ CLI reads `FREVERSE_LEDGER`.
 | `disasm_adapter` | yes | Bounded static disassembly via `objdump`, `radare2`/`r2` or `rizin` |
 | `ledger_record_note` | no | Record a note or hypothesis in `.freverse/ledger.sqlite` |
 | `ledger_list_notes` | yes | List notes and hypotheses filtered by SHA-256 and kind |
+| `ledger_list_targets` | yes | List deduplicated ledger targets with normalized kind and metadata, filtered by `all`, `native`, `web_bundle`, `wasm`, `android`, `ios` or `unknown` |
 | `export_report` | no | Deterministic Markdown or JSON report, optional workspace-confined `out` |
 | `panel_snapshot` | yes | Shared wire-contract panel JSON for the four panels |
 
-Tool schemas are locked in `crates/freverse-mcp/schema-lock.json`. The server
-refuses to start when a schema drifts. Regenerate only after an intentional,
-reviewed contract change:
+Tool schemas are locked in `crates/freverse-mcp/schema-lock.json` (eleven
+tools, SHA-256 per tool). The server refuses to start when a schema drifts.
+Report schema version `2` adds `target_kind`, `target_metadata` and
+`provenance`; ledger schema version `2` adds `target_kind`, `metadata_json`
+and `idx_targets_kind` with in-place v1 migration. Regenerate the lock only
+after an intentional, reviewed contract change:
 
 ```bash
 just schema-lock
@@ -157,9 +173,10 @@ determinism, panel validation and honest tool probing, plus the end-to-end
 test (`crates/freverse-cli/tests/e2e.rs`) that copies the real compiled
 `freverse` ELF binary into a temporary workspace and drives both the CLI and
 the real `freverse-mcp` stdio JSON-RPC server. The E2E test proves static ELF
-inspections, sections/entropy, string extraction, ledger notes/hypotheses,
-reports, panels, workspace path confinement, symlink refusal, missing-tool
-honesty with an empty `PATH`, and the disabled dynamic execution boundary.
+inspections with the v2 normalized envelope, target kind filtering, sections/entropy,
+string extraction, ledger notes/hypotheses, reports, panels, workspace path confinement,
+symlink refusal, missing-tool honesty with an empty `PATH`, and the disabled
+dynamic execution boundary.
 
 ## Releases
 

@@ -2,7 +2,9 @@
 
 `freverse` turns built artifacts into cited static evidence and tracks
 follow-up notes and hypotheses in a local SQLite ledger. M0 is deliberately
-static-only and fail-closed.
+static-only and fail-closed. Reports use a normalized multi-target envelope
+with an explicit target kind (`native`, `web_bundle`, `wasm`, `android`,
+`ios`, `unknown`), target-specific metadata and provenance.
 
 ## Research synthesis
 
@@ -55,26 +57,61 @@ freverse CLI / freverse-mcp (rmcp 3.14, SHA-256 schema-lock.json)
         v
 freverse-core
   binary.rs    goblin ELF/PE/Mach-O parsing, SHA-256, magic, entropy,
-               mitigations, packed heuristics, bounded symbols/sections
+               mitigations, packed heuristics, bounded symbols/sections,
+               normalized TargetKind and TargetMetadata envelope, provenance
   strings.rs   bounded ASCII/UTF-16LE scanning with offsets
   external.rs  honest PATH/GHIDRA_HOME probing, bounded objdump/r2/rizin adapter
   safety.rs    static-only boundary, dynamic execution disabled
   ledger.rs    SQLite (.freverse/ledger.sqlite): targets, functions, notes,
-               hypotheses
+               hypotheses, target kind/metadata schema migration
   report.rs    deterministic Markdown and JSON reports
   panels.rs    binary_status, sections_entropy, findings_notes, reverse_actions
 ```
 
+### Target kinds and schema version
+
+`BinaryReport` (also exported as `ArtifactReport`) is a versioned normalized
+envelope. `BINARY_SCHEMA_VERSION` is `2` in M0 and adds:
+
+- `target_kind`: one of `native`, `web_bundle`, `wasm`, `android`, `ios` or
+  `unknown`, serialized in snake case. Aliases such as `web`, `apk`, `dex`,
+  `aab` and `ipa` are accepted by parsers and normalized to the stable wire
+  label.
+- `target_metadata`: a tagged union keyed by `target_kind` with per-kind
+  metadata (`NativeMetadata`, `WebBundleMetadata`, `WasmMetadata`,
+  `AndroidMetadata`, `IosMetadata`, `UnknownMetadata`).
+- `provenance`: producing tool, adapter, version and optional applied limits.
+- The original flat ELF/PE/Mach-O fields remain for backward compatibility.
+
+Schema version 1 JSON without `target_kind`, `target_metadata` or `provenance`
+still deserializes through serde defaults: `target_kind` defaults to `native`
+and `target_metadata` defaults to an empty `Native` envelope. M0 performs deep
+binary parsing only for native ELF/PE/Mach-O inputs; the other target kinds are
+normalized labels and metadata containers that keep future adapters and ledger
+queries stable without implying dynamic analysis.
+
 ### Ledger schema
 
+Ledger schema version is `2`. Opening a v1 database migrates it in place:
+`targets` gains `target_kind` (default `native`) and `metadata_json` (default
+`{}`), an `idx_targets_kind` index is created, `metadata_json` is backfilled
+from stored `summary_json` where possible, and `schema_meta.schema_version` is
+updated to `2`. Existing SHA-256 deduplicated rows and `analysis_count` are
+preserved, and re-analyzing a legacy target records the v2 envelope.
+
 - `targets`: SHA-256 primary key, size, format, arch, endianness, entry point,
-  packed flag, name/path hints, full report JSON, first/last seen and
-  `analysis_count`.
+  packed flag, name/path hints, full report JSON, normalized `target_kind`,
+  serialized `metadata_json`, first/last seen and `analysis_count`.
 - `functions`: target SHA-256, optional address/size, name, kind and source
   (`function`, `export`, `import`, `object`, `symbol`, ...).
 - `notes`: optional target SHA-256, title, body, created timestamp.
 - `hypotheses`: optional target SHA-256, title, body, confidence
   (`low`/`medium`/`high`), status (`open`/`supported`/`refuted`) and timestamp.
+
+The ledger exposes `list_targets` and `list_targets_by_kind` (also available as
+`freverse targets --kind <kind>`) newest-first with an optional kind filter and
+bounded `limit`. The `ledger_list_targets` MCP tool mirrors this query over
+stdio with `kind` (`all` by default) and `limit` (1..=1000, default 100).
 
 ### Budgets
 
@@ -96,5 +133,8 @@ freverse-core
 M0 has no dynamic analysis path. `DYNAMIC_EXECUTION_ENABLED` is `false`,
 `request_dynamic_analysis` always returns `dynamic_disabled`, `reverse_doctor`
 surfaces the policy, and the MCP registry contains no execute/run/debug tool.
-Future dynamic work requires a sandboxed runner and an explicit operator
-capability; it never falls back to host execution.
+Normalized target kinds (`web_bundle`, `wasm`, `android`, `ios`, `unknown`)
+do not add any execute, install, emulate or debug path; artifacts are never
+executed and metadata stays inert evidence. Future dynamic work requires a
+sandboxed runner and an explicit operator capability; it never falls back to
+host execution.

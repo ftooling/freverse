@@ -327,6 +327,11 @@ fn freverse_cli_and_mcp_end_to_end() {
     let target_sha = inspect["sha256"].as_str().expect("sha256").to_string();
     assert_eq!(target_sha.len(), 64);
     assert!(target_sha.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(inspect["schema_version"], 2);
+    assert_eq!(inspect["target_kind"], "native");
+    assert_eq!(inspect["target_metadata"]["target_kind"], "native");
+    assert_eq!(inspect["provenance"]["tool"], "freverse");
+    assert_eq!(inspect["provenance"]["adapter"], "freverse-core");
     assert_eq!(inspect["format"], native_format());
     // The analyzer normalizes the host architecture to the same names Rust
     // itself uses, so Apple Silicon reports "aarch64", not "x86_64".
@@ -372,7 +377,38 @@ fn freverse_cli_and_mcp_end_to_end() {
     let inspect_human_text = String::from_utf8_lossy(&inspect_human.stdout);
     assert!(inspect_human_text.contains("hardening:"));
     assert!(inspect_human_text.contains("static-only"));
+    assert!(inspect_human_text.contains("target kind: native"));
     // The human inspect above was analysis 3; the MCP inspect below is analysis 4.
+
+    let native_targets = parse_json_stdout(&run_cli(
+        &["targets", "--kind", "native", "--json"],
+        &workspace,
+        &[],
+    ));
+    assert_eq!(native_targets["count"], 1);
+    assert_eq!(native_targets["targets"][0]["sha256"], target_sha.as_str());
+    assert_eq!(native_targets["targets"][0]["target_kind"], "native");
+    assert_eq!(
+        native_targets["targets"][0]["metadata"]["target_kind"],
+        "native"
+    );
+    let wasm_targets = parse_json_stdout(&run_cli(
+        &["targets", "--kind", "wasm", "--json"],
+        &workspace,
+        &[],
+    ));
+    assert_eq!(wasm_targets["count"], 0);
+    assert!(
+        wasm_targets["targets"]
+            .as_array()
+            .expect("targets")
+            .is_empty()
+    );
+    let targets_human = run_cli(&["targets", "--kind", "native"], &workspace, &[]);
+    assert!(targets_human.status.success());
+    let targets_text = String::from_utf8_lossy(&targets_human.stdout);
+    assert!(targets_text.contains("1 targets"));
+    assert!(targets_text.contains("[native]"));
 
     let sections = parse_json_stdout(&run_cli(
         &["sections", binary_name, "--json", "--limit", "3"],
@@ -614,6 +650,7 @@ fn freverse_cli_and_mcp_end_to_end() {
     let markdown = String::from_utf8(report_one.stdout).expect("utf8");
     assert!(markdown.contains("Static-only analysis"));
     assert!(markdown.contains(&target_sha));
+    assert!(markdown.contains("Target kind: native"));
     assert!(markdown.contains("## Mitigations"));
     assert!(markdown.contains("Entry wrapper"));
     assert!(markdown.contains("Static linking hypothesis"));
@@ -649,6 +686,12 @@ fn freverse_cli_and_mcp_end_to_end() {
     assert_eq!(report_json["generator"], "freverse");
     assert_eq!(report_json["static_only"], true);
     assert_eq!(report_json["target"]["sha256"], target_sha.as_str());
+    assert_eq!(report_json["target"]["target_kind"], "native");
+    assert_eq!(
+        report_json["target"]["target_metadata"]["target_kind"],
+        "native"
+    );
+    assert_eq!(report_json["provenance"]["tool"], "freverse");
     assert_eq!(report_json["notes"].as_array().expect("notes").len(), 1);
     assert_eq!(report_json["hypotheses"].as_array().expect("hyps").len(), 1);
     assert!(
@@ -753,6 +796,7 @@ fn freverse_cli_and_mcp_end_to_end() {
             "disasm_adapter",
             "ledger_record_note",
             "ledger_list_notes",
+            "ledger_list_targets",
             "export_report",
             "panel_snapshot",
         ]
@@ -772,6 +816,8 @@ fn freverse_cli_and_mcp_end_to_end() {
 
     let (is_error, inspected) = rpc.call("inspect_binary", json!({"path": binary_name}));
     assert!(!is_error, "{inspected}");
+    assert_eq!(inspected["schema_version"], 2);
+    assert_eq!(inspected["target_kind"], "native");
     assert_eq!(inspected["format"], native_format());
     assert_eq!(inspected["sha256"], target_sha.as_str());
     assert_eq!(inspected["ledger"]["analysis_count"], 4);
@@ -844,6 +890,21 @@ fn freverse_cli_and_mcp_end_to_end() {
     let (is_error, all_notes) = rpc.call("ledger_list_notes", json!({}));
     assert!(!is_error, "{all_notes}");
     assert_eq!(all_notes["count"], 3);
+    let (is_error, listed_targets) = rpc.call("ledger_list_targets", json!({"kind": "native"}));
+    assert!(!is_error, "{listed_targets}");
+    assert_eq!(listed_targets["count"], 1);
+    assert_eq!(listed_targets["targets"][0]["sha256"], target_sha.as_str());
+    assert_eq!(listed_targets["targets"][0]["target_kind"], "native");
+    assert_eq!(
+        listed_targets["targets"][0]["metadata"]["target_kind"],
+        "native"
+    );
+    let (is_error, empty_targets) = rpc.call("ledger_list_targets", json!({"kind": "ios"}));
+    assert!(!is_error, "{empty_targets}");
+    assert_eq!(empty_targets["count"], 0);
+    let (is_error, bad_kind) = rpc.call("ledger_list_targets", json!({"kind": "firmware"}));
+    assert!(is_error, "{bad_kind}");
+    assert_eq!(bad_kind["error"]["code"], "invalid_arguments");
 
     let (is_error, exported) = rpc.call(
         "export_report",
