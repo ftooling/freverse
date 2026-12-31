@@ -14,7 +14,9 @@ use freverse_core::binary::{
     sections_view,
 };
 use freverse_core::external::{DisasmOptions, disasm_adapter, doctor_report};
-use freverse_core::ledger::{Ledger, NoteFilter, NoteInput, NoteKind, TargetFilter};
+use freverse_core::ledger::{
+    Ledger, MAX_NOTE_LIMIT, NoteFilter, NoteInput, NoteKind, TargetFilter,
+};
 use freverse_core::panels::render_panel;
 use freverse_core::report::{ReportFormat, export_report};
 use freverse_core::strings::{extract_strings, parse_string_options};
@@ -715,6 +717,9 @@ fn cmd_targets(args: &[String]) -> Result<ExitCode, String> {
             other => return Err(format!("unknown argument `{other}` for targets")),
         }
         index += 1;
+    }
+    if !(1..=MAX_NOTE_LIMIT).contains(&limit) {
+        return Err(format!("limit {limit} is outside 1..={MAX_NOTE_LIMIT}"));
     }
     let target_kind = if kind.trim().eq_ignore_ascii_case("all") {
         None

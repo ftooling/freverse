@@ -217,6 +217,44 @@ fn has_string(report: &Value, value: &str, encoding: &str) -> bool {
 }
 
 #[test]
+fn targets_limit_validated_before_ledger_exists() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+
+    for limit in ["0", "1001"] {
+        let output = run_cli(&["targets", "--limit", limit, "--json"], &workspace, &[]);
+        assert!(!output.status.success(), "limit {limit} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("outside 1..=1000"),
+            "unexpected error for limit {limit}: {stderr}"
+        );
+        assert!(!workspace.join(".freverse").exists());
+    }
+
+    let binary_name = "freverse-bin";
+    std::fs::copy(cli_binary(), workspace.join(binary_name)).expect("copy freverse binary");
+    let inspect = run_cli(&["inspect", binary_name, "--json"], &workspace, &[]);
+    assert!(
+        inspect.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    assert!(workspace.join(".freverse").join("ledger.sqlite").is_file());
+
+    for limit in ["0", "1001"] {
+        let output = run_cli(&["targets", "--limit", limit, "--json"], &workspace, &[]);
+        assert!(!output.status.success(), "limit {limit} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("outside 1..=1000"),
+            "unexpected error for limit {limit}: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn freverse_cli_and_mcp_end_to_end() {
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace = temp.path().join("workspace");

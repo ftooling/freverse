@@ -637,6 +637,28 @@ impl BinaryReport {
     pub fn normalized_target_kind(&self) -> TargetKind {
         self.target_kind
     }
+
+    /// Reconstruct normalized target metadata from the flat report fields.
+    #[must_use]
+    pub fn metadata_from_flat_fields(&self) -> TargetMetadata {
+        TargetMetadata::Native(NativeMetadata {
+            interpreter: self.interpreter.clone(),
+            soname: self.soname.clone(),
+            needed_libraries: self.needed_libraries.clone(),
+            image_base: self.image_base,
+            entry_point: self.entry_point,
+        })
+    }
+
+    /// Normalize legacy v1 metadata from the flat report fields.
+    #[must_use]
+    pub fn normalized_metadata(&self) -> TargetMetadata {
+        if self.schema_version < BINARY_SCHEMA_VERSION {
+            self.metadata_from_flat_fields()
+        } else {
+            self.target_metadata.clone()
+        }
+    }
 }
 
 /// Shannon entropy in bits per byte.
