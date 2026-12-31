@@ -19,9 +19,11 @@ pub mod safety;
 pub mod strings;
 
 pub use binary::{
-    BinaryError, BinaryLimits, BinaryReport, HIGH_ENTROPY_THRESHOLD, ImportsExportsView, MagicInfo,
-    Mitigation, MitigationStatus, Mitigations, RelroMitigation, RelroStatus, SectionInfo,
-    SectionsView, SymbolInfo, SymbolTotals, SymbolTruncation, analyze_bytes,
+    AndroidMetadata, ArtifactIdentity, ArtifactProvenance, ArtifactReport, BinaryError,
+    BinaryLimits, BinaryReport, HIGH_ENTROPY_THRESHOLD, ImportsExportsView, IosMetadata, MagicInfo,
+    Mitigation, MitigationStatus, Mitigations, NativeMetadata, RelroMitigation, RelroStatus,
+    SectionInfo, SectionsView, SymbolInfo, SymbolTotals, SymbolTruncation, TargetKind,
+    TargetMetadata, UnknownMetadata, WasmMetadata, WebBundleMetadata, analyze_bytes,
     analyze_bytes_with_limit, analyze_file, analyze_file_with_limit, detect_magic, entropy,
     imports_exports_view, read_file_bounded, sections_view,
 };
@@ -33,7 +35,7 @@ pub use external::{
 pub use identity::{FreverseIdentity, IdentityError};
 pub use ledger::{
     FunctionRecord, Ledger, LedgerCounts, LedgerError, NoteEntry, NoteFilter, NoteInput, NoteKind,
-    RecordedNote, TargetRecord, TargetUpsert,
+    RecordedNote, TargetFilter, TargetRecord, TargetUpsert,
 };
 pub use panel::{
     ActionBar, Badge, KeyValueEntry, KeyValuePanel, LogLevel, LogLine, LogStreamPanel,

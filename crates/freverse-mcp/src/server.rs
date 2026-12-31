@@ -145,7 +145,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_registry_lists_ten_tools() {
+    fn default_registry_lists_eleven_tools() {
         let dir = tempfile::tempdir().expect("tempdir");
         let server =
             FreverseMcpServer::from_paths(Some(dir.path().to_path_buf()), None).expect("server");
@@ -160,6 +160,7 @@ mod tests {
                 "disasm_adapter",
                 "ledger_record_note",
                 "ledger_list_notes",
+                "ledger_list_targets",
                 "export_report",
                 "panel_snapshot",
             ]

@@ -7,10 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use freverse_core::binary::{
-    BinaryError, analyze_file, imports_exports_view, read_file_bounded, sections_view,
+    BinaryError, TargetKind, analyze_file, imports_exports_view, read_file_bounded, sections_view,
 };
 use freverse_core::external::{DisasmOptions, ExternalError, disasm_adapter, doctor_report};
-use freverse_core::ledger::{Ledger, LedgerError, NoteFilter, NoteInput, NoteKind};
+use freverse_core::ledger::{Ledger, LedgerError, NoteFilter, NoteInput, NoteKind, TargetFilter};
 use freverse_core::panels::{PANEL_IDS, render_panel};
 use freverse_core::report::{ReportFormat, export_report};
 use freverse_core::strings::{
@@ -488,6 +488,20 @@ fn list_notes_schema() -> Map<String, Value> {
     )
 }
 
+fn list_targets_schema() -> Map<String, Value> {
+    object_schema(
+        json!({
+            "kind": {
+                "type": "string",
+                "enum": ["all", "native", "web_bundle", "wasm", "android", "ios", "unknown"],
+                "default": "all"
+            },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }
+        }),
+        &[],
+    )
+}
+
 fn export_report_schema() -> Map<String, Value> {
     object_schema(
         json!({
@@ -672,6 +686,52 @@ fn handle_list_notes(context: &ServerContext, arguments: Value) -> Result<Value,
         .map_err(|error| ToolError::new("internal_error", error.to_string()))
 }
 
+fn handle_list_targets(context: &ServerContext, arguments: Value) -> Result<Value, ToolError> {
+    let map = ensure_known_args(&arguments, &["kind", "limit"])?;
+    let target_kind = match optional_str(map, "kind")? {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("all") {
+                None
+            } else {
+                Some(
+                    TargetKind::parse(trimmed)
+                        .map_err(ToolError::invalid)?
+                        .as_str()
+                        .to_string(),
+                )
+            }
+        }
+        None => None,
+    };
+    let limit = optional_usize(map, "limit", 100, 1, 1000)?;
+    let Some(ledger) = context.open_existing_ledger()? else {
+        return Ok(json!({"targets": [], "count": 0}));
+    };
+    let targets = ledger
+        .list_targets(&TargetFilter {
+            target_kind,
+            limit: Some(limit),
+        })
+        .map_err(ledger_error)?;
+    let mut rows = Vec::with_capacity(targets.len());
+    for target in targets {
+        let metadata = target.metadata().map_err(ledger_error)?;
+        let mut value = serde_json::to_value(&target)
+            .map_err(|error| ToolError::new("internal_error", error.to_string()))?;
+        if let Value::Object(ref mut object) = value {
+            object.insert(
+                "metadata".to_string(),
+                serde_json::to_value(metadata)
+                    .map_err(|error| ToolError::new("internal_error", error.to_string()))?,
+            );
+        }
+        rows.push(value);
+    }
+    let count = rows.len();
+    Ok(json!({"targets": rows, "count": count}))
+}
+
 fn handle_export_report(context: &ServerContext, arguments: Value) -> Result<Value, ToolError> {
     let map = ensure_known_args(&arguments, &["sha256", "path", "format", "out"])?;
     let sha256 = optional_str(map, "sha256")?;
@@ -764,7 +824,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "inspect_binary",
-            description: "Statically analyze an ELF, PE or Mach-O artifact inside the workspace: SHA-256, magic, arch, entry point, sections with Shannon entropy, imports/exports/symbols, NX/PIE/RELRO/canary evidence, packing heuristics and ledger recording. The artifact is never executed.",
+            description: "Statically analyze an ELF, PE or Mach-O artifact inside the workspace: normalized target kind, SHA-256, magic, arch, entry point, sections with Shannon entropy, imports/exports/symbols, NX/PIE/RELRO/canary evidence, packing heuristics, provenance and ledger recording. The artifact is never executed.",
             read_only: false,
             schema: inspect_schema,
             handler: handle_inspect_binary,
@@ -812,6 +872,13 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             handler: handle_list_notes,
         },
         ToolSpec {
+            name: "ledger_list_targets",
+            description: "List SHA-256 deduplicated targets from the SQLite evidence ledger with normalized target kind, metadata and optional kind filter.",
+            read_only: true,
+            schema: list_targets_schema,
+            handler: handle_list_targets,
+        },
+        ToolSpec {
             name: "export_report",
             description: "Export a deterministic Markdown or JSON report for a ledger target (by SHA-256 or workspace path). Optionally writes the bounded report inside the workspace with `out`.",
             read_only: false,
@@ -833,9 +900,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_ten_tools_and_unknown_args_are_rejected() {
+    fn registry_has_eleven_tools_and_unknown_args_are_rejected() {
         let specs = tool_specs();
-        assert_eq!(specs.len(), 10);
+        assert_eq!(specs.len(), 11);
         let names: Vec<&str> = specs.iter().map(|spec| spec.name).collect();
         assert_eq!(
             names,
@@ -848,6 +915,7 @@ mod tests {
                 "disasm_adapter",
                 "ledger_record_note",
                 "ledger_list_notes",
+                "ledger_list_targets",
                 "export_report",
                 "panel_snapshot",
             ]

@@ -42,8 +42,8 @@ use thiserror::Error;
 
 use crate::sha256_hex;
 
-/// Result schema version.
-pub const BINARY_SCHEMA_VERSION: u32 = 1;
+/// Result schema version for the normalized artifact envelope.
+pub const BINARY_SCHEMA_VERSION: u32 = 2;
 /// Maximum input bytes analyzed or read for strings.
 pub const MAX_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Shannon entropy above which a section is flagged as likely packed/encrypted.
@@ -61,6 +61,235 @@ pub const MAX_SYMBOLS: usize = 4096;
 /// The `UPX!` marker heuristic only scans the first 4 KiB so literals embedded
 /// in ordinary code or data sections do not trigger self false positives.
 pub const UPX_MARKER_SCAN_BYTES: usize = 4096;
+
+/// Normalized target kind for an analyzed artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    /// Native ELF/PE/Mach-O binary.
+    #[default]
+    Native,
+    /// Web bundle (JS/HTML/CSS/assets).
+    WebBundle,
+    /// WebAssembly module.
+    Wasm,
+    /// Android package (APK/AAB/DEX).
+    Android,
+    /// Apple iOS package (IPA/Mach-O app bundle context).
+    Ios,
+    /// Recognized but unsupported/unknown target.
+    Unknown,
+}
+
+impl TargetKind {
+    /// Stable wire label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::WebBundle => "web_bundle",
+            Self::Wasm => "wasm",
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a target kind case-insensitively.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for unknown kinds.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" => Ok(Self::Native),
+            "web_bundle" | "webbundle" | "web" => Ok(Self::WebBundle),
+            "wasm" => Ok(Self::Wasm),
+            "android" | "apk" | "aab" | "dex" => Ok(Self::Android),
+            "ios" | "ipa" => Ok(Self::Ios),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(format!(
+                "invalid target kind `{other}` (expected native|web_bundle|wasm|android|ios|unknown)"
+            )),
+        }
+    }
+}
+
+/// Normalized artifact identity fields shared across target kinds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactIdentity {
+    /// Original path hint when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// File name when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Lowercase SHA-256 of the artifact bytes.
+    pub sha256: String,
+    /// Artifact size in bytes.
+    pub size: u64,
+    /// File magic identification.
+    pub magic: MagicInfo,
+    /// Normalized format label (`elf64`, `pe32`, `wasm`, `apk`, ...).
+    pub format: String,
+}
+
+/// Provenance for a normalized report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactProvenance {
+    /// Producing tool name.
+    pub tool: String,
+    /// Adapter/parser name.
+    pub adapter: String,
+    /// Producing tool version.
+    pub version: String,
+    /// Budgets/limits applied during analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<serde_json::Value>,
+}
+
+impl Default for ArtifactProvenance {
+    fn default() -> Self {
+        Self {
+            tool: "freverse".to_string(),
+            adapter: "freverse-core".to_string(),
+            version: crate::VERSION.to_string(),
+            limits: None,
+        }
+    }
+}
+
+/// Native target-specific metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NativeMetadata {
+    /// ELF program interpreter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
+    /// ELF/Mach-O soname/install name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soname: Option<String>,
+    /// Needed shared libraries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needed_libraries: Vec<String>,
+    /// Image base when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_base: Option<u64>,
+    /// Entry point virtual address when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_point: Option<u64>,
+}
+
+/// Web bundle target-specific metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WebBundleMetadata {
+    /// Detected bundle kind (spa, ssr, extension, unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_kind: Option<String>,
+    /// Entrypoint scripts/assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entrypoints: Vec<String>,
+    /// Discovered routes/endpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<String>,
+    /// Source map references.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_maps: Vec<String>,
+}
+
+/// WebAssembly target-specific metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WasmMetadata {
+    /// Imported modules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_modules: Vec<String>,
+    /// Exported names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub export_names: Vec<String>,
+    /// Detected WASM features/sections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+/// Android target-specific metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AndroidMetadata {
+    /// Package name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Manifest components/permissions summary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<String>,
+    /// Declared permissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+    /// Signing/certificate hints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signing: Vec<String>,
+}
+
+/// iOS target-specific metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IosMetadata {
+    /// Bundle identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// Entitlements/capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entitlements: Vec<String>,
+    /// URL schemes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub url_schemes: Vec<String>,
+    /// Signing hints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signing: Vec<String>,
+}
+
+/// Unknown target-specific metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UnknownMetadata {
+    /// Reason the target could not be normalized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Target-specific metadata envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target_kind", rename_all = "snake_case")]
+pub enum TargetMetadata {
+    /// Native ELF/PE/Mach-O metadata.
+    Native(NativeMetadata),
+    /// Web bundle metadata.
+    WebBundle(WebBundleMetadata),
+    /// WebAssembly metadata.
+    Wasm(WasmMetadata),
+    /// Android metadata.
+    Android(AndroidMetadata),
+    /// iOS metadata.
+    Ios(IosMetadata),
+    /// Unknown target metadata.
+    Unknown(UnknownMetadata),
+}
+
+impl Default for TargetMetadata {
+    fn default() -> Self {
+        Self::Native(NativeMetadata::default())
+    }
+}
+
+impl TargetMetadata {
+    /// The target kind represented by this metadata.
+    #[must_use]
+    pub fn kind(&self) -> TargetKind {
+        match self {
+            Self::Native(_) => TargetKind::Native,
+            Self::WebBundle(_) => TargetKind::WebBundle,
+            Self::Wasm(_) => TargetKind::Wasm,
+            Self::Android(_) => TargetKind::Android,
+            Self::Ios(_) => TargetKind::Ios,
+            Self::Unknown(_) => TargetKind::Unknown,
+        }
+    }
+}
 
 /// Binary analysis failures.
 #[derive(Debug, Error)]
@@ -321,11 +550,19 @@ impl Default for BinaryLimits {
     }
 }
 
-/// Complete static analysis report for one ELF, PE or Mach-O artifact.
+/// Normalized static artifact report / envelope.
+///
+/// Preserves the original flat ELF/PE/Mach-O fields for backward
+/// compatibility while adding `target_kind`, target-specific metadata,
+/// and provenance. `schema_version` 2 is the normalized envelope; older
+/// v1-shaped JSON (missing the new fields) deserializes via defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BinaryReport {
     /// Report schema version.
     pub schema_version: u32,
+    /// Normalized target kind.
+    #[serde(default)]
+    pub target_kind: TargetKind,
     /// Lowercase SHA-256 of the artifact bytes.
     pub sha256: String,
     /// Artifact size in bytes.
@@ -370,6 +607,58 @@ pub struct BinaryReport {
     pub limits: BinaryLimits,
     /// Honest parser warnings.
     pub warnings: Vec<String>,
+    /// Target-specific normalized metadata.
+    #[serde(default)]
+    pub target_metadata: TargetMetadata,
+    /// Provenance for this report.
+    #[serde(default)]
+    pub provenance: ArtifactProvenance,
+}
+
+/// Normalized artifact report envelope name.
+pub type ArtifactReport = BinaryReport;
+
+impl BinaryReport {
+    /// Normalized identity view over the flat fields.
+    #[must_use]
+    pub fn identity(&self) -> ArtifactIdentity {
+        ArtifactIdentity {
+            path: None,
+            name: None,
+            sha256: self.sha256.clone(),
+            size: self.size,
+            magic: self.magic.clone(),
+            format: self.format.clone(),
+        }
+    }
+
+    /// Normalized target kind.
+    #[must_use]
+    pub fn normalized_target_kind(&self) -> TargetKind {
+        self.target_kind
+    }
+
+    /// Reconstruct normalized target metadata from the flat report fields.
+    #[must_use]
+    pub fn metadata_from_flat_fields(&self) -> TargetMetadata {
+        TargetMetadata::Native(NativeMetadata {
+            interpreter: self.interpreter.clone(),
+            soname: self.soname.clone(),
+            needed_libraries: self.needed_libraries.clone(),
+            image_base: self.image_base,
+            entry_point: self.entry_point,
+        })
+    }
+
+    /// Normalize legacy v1 metadata from the flat report fields.
+    #[must_use]
+    pub fn normalized_metadata(&self) -> TargetMetadata {
+        if self.schema_version < BINARY_SCHEMA_VERSION {
+            self.metadata_from_flat_fields()
+        } else {
+            self.target_metadata.clone()
+        }
+    }
 }
 
 /// Shannon entropy in bits per byte.
@@ -976,8 +1265,25 @@ fn analyze_elf(
         warnings.push("no ELF section headers present (stripped section table)".to_string());
     }
 
+    let entry_point = (elf.entry != 0).then_some(elf.entry);
+    let interpreter = elf.interpreter.map(ToString::to_string);
+    let soname = elf.soname.map(ToString::to_string);
+    let needed_libraries: Vec<String> =
+        elf.libraries.iter().map(|lib| (*lib).to_string()).collect();
+    let limits = BinaryLimits {
+        truncated_sections: section_total > sections.len(),
+        truncated_imports: totals.0 > imports.len(),
+        truncated_exports: totals.1 > exports.len(),
+        truncated_symbols: totals.2 > symbols.len(),
+        ..BinaryLimits::default()
+    };
+    let provenance = ArtifactProvenance {
+        limits: serde_json::to_value(&limits).ok(),
+        ..ArtifactProvenance::default()
+    };
     BinaryReport {
         schema_version: BINARY_SCHEMA_VERSION,
+        target_kind: TargetKind::Native,
         sha256,
         size: bytes.len() as u64,
         magic,
@@ -985,18 +1291,12 @@ fn analyze_elf(
         kind: kind.to_string(),
         arch: elf_arch(elf.header.e_machine),
         endianness: if elf.little_endian { "little" } else { "big" }.to_string(),
-        entry_point: (elf.entry != 0).then_some(elf.entry),
+        entry_point,
         image_base,
-        interpreter: elf.interpreter.map(ToString::to_string),
-        soname: elf.soname.map(ToString::to_string),
-        needed_libraries: elf.libraries.iter().map(|lib| (*lib).to_string()).collect(),
-        limits: BinaryLimits {
-            truncated_sections: section_total > sections.len(),
-            truncated_imports: totals.0 > imports.len(),
-            truncated_exports: totals.1 > exports.len(),
-            truncated_symbols: totals.2 > symbols.len(),
-            ..BinaryLimits::default()
-        },
+        interpreter: interpreter.clone(),
+        soname: soname.clone(),
+        needed_libraries: needed_libraries.clone(),
+        limits,
         sections,
         imports,
         exports,
@@ -1011,6 +1311,14 @@ fn analyze_elf(
         packing_indicators,
         high_entropy_sections,
         warnings,
+        target_metadata: TargetMetadata::Native(NativeMetadata {
+            interpreter,
+            soname,
+            needed_libraries,
+            image_base,
+            entry_point,
+        }),
+        provenance,
     }
 }
 
@@ -1162,8 +1470,24 @@ fn analyze_pe(
         packing_indicators.push("UPX! marker found in the first 4 KiB".to_string());
     }
 
+    let entry_point = (pe.entry != 0).then_some(pe.image_base + u64::from(pe.entry));
+    let image_base = Some(pe.image_base);
+    let soname = pe.name.map(ToString::to_string);
+    let needed_libraries: Vec<String> = pe.libraries.iter().map(|lib| (*lib).to_string()).collect();
+    let limits = BinaryLimits {
+        truncated_sections: section_total > sections.len(),
+        truncated_imports: import_total > imports.len(),
+        truncated_exports: export_total > export_items.len(),
+        truncated_symbols: symbol_total > symbols.len(),
+        ..BinaryLimits::default()
+    };
+    let provenance = ArtifactProvenance {
+        limits: serde_json::to_value(&limits).ok(),
+        ..ArtifactProvenance::default()
+    };
     BinaryReport {
         schema_version: BINARY_SCHEMA_VERSION,
+        target_kind: TargetKind::Native,
         sha256,
         size: bytes.len() as u64,
         magic,
@@ -1171,18 +1495,12 @@ fn analyze_pe(
         kind: if pe.is_lib { "dll" } else { "executable" }.to_string(),
         arch: pe_arch(pe.header.coff_header.machine),
         endianness: "little".to_string(),
-        entry_point: (pe.entry != 0).then_some(pe.image_base + u64::from(pe.entry)),
-        image_base: Some(pe.image_base),
+        entry_point,
+        image_base,
         interpreter: None,
-        soname: pe.name.map(ToString::to_string),
-        needed_libraries: pe.libraries.iter().map(|lib| (*lib).to_string()).collect(),
-        limits: BinaryLimits {
-            truncated_sections: section_total > sections.len(),
-            truncated_imports: import_total > imports.len(),
-            truncated_exports: export_total > export_items.len(),
-            truncated_symbols: symbol_total > symbols.len(),
-            ..BinaryLimits::default()
-        },
+        soname: soname.clone(),
+        needed_libraries: needed_libraries.clone(),
+        limits,
         sections,
         imports,
         exports: export_items,
@@ -1200,6 +1518,14 @@ fn analyze_pe(
         packing_indicators,
         high_entropy_sections,
         warnings,
+        target_metadata: TargetMetadata::Native(NativeMetadata {
+            interpreter: None,
+            soname,
+            needed_libraries,
+            image_base,
+            entry_point,
+        }),
+        provenance,
     }
 }
 
@@ -1411,8 +1737,23 @@ fn analyze_macho(
         packing_indicators.push("UPX! marker found in the first 4 KiB".to_string());
     }
 
+    let limits = BinaryLimits {
+        truncated_sections: section_total > sections.len(),
+        truncated_imports: import_total > imports.len(),
+        truncated_exports: export_total > exports.len(),
+        truncated_symbols: symbol_total > symbols.len(),
+        ..BinaryLimits::default()
+    };
+    let provenance = ArtifactProvenance {
+        limits: serde_json::to_value(&limits).ok(),
+        ..ArtifactProvenance::default()
+    };
+    let entry_point = (macho.entry != 0).then_some(macho.entry);
+    let soname = macho.name.map(ToString::to_string);
+    let needed_libraries: Vec<String> = macho.libs.iter().map(|lib| (*lib).to_string()).collect();
     BinaryReport {
         schema_version: BINARY_SCHEMA_VERSION,
+        target_kind: TargetKind::Native,
         sha256,
         size: bytes.len() as u64,
         magic,
@@ -1420,18 +1761,11 @@ fn analyze_macho(
         kind: mach_kind(macho.header.filetype).to_string(),
         arch: mach_arch(macho.header.cputype, macho.header.cpusubtype),
         endianness: if macho.little_endian { "little" } else { "big" }.to_string(),
-        entry_point: (macho.entry != 0).then_some(macho.entry),
+        entry_point,
         image_base: None,
         interpreter: None,
-        soname: macho.name.map(ToString::to_string),
-        needed_libraries: macho.libs.iter().map(|lib| (*lib).to_string()).collect(),
-        limits: BinaryLimits {
-            truncated_sections: section_total > sections.len(),
-            truncated_imports: import_total > imports.len(),
-            truncated_exports: export_total > exports.len(),
-            truncated_symbols: symbol_total > symbols.len(),
-            ..BinaryLimits::default()
-        },
+        soname: soname.clone(),
+        needed_libraries: needed_libraries.clone(),
         sections,
         imports,
         exports,
@@ -1448,7 +1782,16 @@ fn analyze_macho(
         packed_suspected: !packing_indicators.is_empty() || !high_entropy_sections.is_empty(),
         packing_indicators,
         high_entropy_sections,
+        limits,
         warnings,
+        target_metadata: TargetMetadata::Native(NativeMetadata {
+            interpreter: None,
+            soname,
+            needed_libraries,
+            image_base: None,
+            entry_point,
+        }),
+        provenance,
     }
 }
 
@@ -1854,5 +2197,107 @@ mod tests {
         assert!(section_packed(".payload", 4096, high));
         assert!(!section_packed(".text", 512, high));
         assert!(!section_packed(".text", 4096, 5.0));
+    }
+
+    #[test]
+    fn target_kind_serde_roundtrips_all_variants() {
+        let kinds = [
+            TargetKind::Native,
+            TargetKind::WebBundle,
+            TargetKind::Wasm,
+            TargetKind::Android,
+            TargetKind::Ios,
+            TargetKind::Unknown,
+        ];
+        for kind in kinds {
+            let encoded = serde_json::to_string(&kind).expect("serialize target kind");
+            assert_eq!(encoded, format!("\"{}\"", kind.as_str()));
+            let decoded: TargetKind = serde_json::from_str(&encoded).expect("deserialize kind");
+            assert_eq!(decoded, kind);
+            assert_eq!(TargetKind::parse(kind.as_str()).expect("parse kind"), kind);
+        }
+        assert_eq!(
+            TargetKind::parse("WEB").expect("alias"),
+            TargetKind::WebBundle
+        );
+        assert_eq!(
+            TargetKind::parse("apk").expect("alias"),
+            TargetKind::Android
+        );
+        assert_eq!(TargetKind::parse("ipa").expect("alias"), TargetKind::Ios);
+        assert!(TargetKind::parse("firmware").is_err());
+        assert_eq!(TargetKind::default(), TargetKind::Native);
+    }
+
+    #[test]
+    fn target_metadata_serde_roundtrips_all_variants() {
+        let metadata = [
+            TargetMetadata::Native(NativeMetadata {
+                interpreter: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+                soname: Some("libfreverse.so".to_string()),
+                needed_libraries: vec!["libc.so.6".to_string()],
+                image_base: Some(0x400000),
+                entry_point: Some(0x401000),
+            }),
+            TargetMetadata::WebBundle(WebBundleMetadata {
+                bundle_kind: Some("spa".to_string()),
+                entrypoints: vec!["index.js".to_string()],
+                routes: vec!["/".to_string()],
+                source_maps: vec!["index.js.map".to_string()],
+            }),
+            TargetMetadata::Wasm(WasmMetadata {
+                imported_modules: vec!["env".to_string()],
+                export_names: vec!["main".to_string()],
+                features: vec!["bulk-memory".to_string()],
+            }),
+            TargetMetadata::Android(AndroidMetadata {
+                package: Some("dev.freverse.app".to_string()),
+                components: vec!["activity:Main".to_string()],
+                permissions: vec!["INTERNET".to_string()],
+                signing: vec!["v2".to_string()],
+            }),
+            TargetMetadata::Ios(IosMetadata {
+                bundle_id: Some("dev.freverse.ios".to_string()),
+                entitlements: vec!["get-task-allow".to_string()],
+                url_schemes: vec!["freverse".to_string()],
+                signing: vec!["codesign".to_string()],
+            }),
+            TargetMetadata::Unknown(UnknownMetadata {
+                reason: Some("unsupported container".to_string()),
+            }),
+        ];
+        for entry in metadata {
+            let value = serde_json::to_value(&entry).expect("serialize metadata");
+            assert_eq!(value["target_kind"], entry.kind().as_str());
+            let decoded: TargetMetadata = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(decoded, entry);
+            assert_eq!(decoded.kind(), entry.kind());
+        }
+    }
+
+    #[test]
+    fn normalized_report_fields_default_for_v1_json() {
+        let report = analyze_bytes(&minimal_pe_fixture()).expect("pe parses");
+        assert_eq!(report.schema_version, BINARY_SCHEMA_VERSION);
+        assert_eq!(report.schema_version, 2);
+        assert_eq!(report.target_kind, TargetKind::Native);
+        assert_eq!(report.target_metadata.kind(), TargetKind::Native);
+        assert_eq!(report.provenance.tool, "freverse");
+        assert_eq!(report.provenance.adapter, "freverse-core");
+        assert!(!report.provenance.version.is_empty());
+        assert!(report.provenance.limits.is_some());
+
+        let mut legacy = serde_json::to_value(&report).expect("serialize report");
+        let object = legacy.as_object_mut().expect("object");
+        object.insert("schema_version".to_string(), serde_json::json!(1));
+        object.remove("target_kind");
+        object.remove("target_metadata");
+        object.remove("provenance");
+        let decoded: BinaryReport = serde_json::from_value(legacy).expect("legacy v1 report");
+        assert_eq!(decoded.schema_version, 1);
+        assert_eq!(decoded.target_kind, TargetKind::Native);
+        assert_eq!(decoded.target_metadata, TargetMetadata::default());
+        assert_eq!(decoded.provenance, ArtifactProvenance::default());
+        assert_eq!(decoded.sha256, report.sha256);
     }
 }

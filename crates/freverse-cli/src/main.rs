@@ -4,16 +4,19 @@
 //! `freverse` command line interface.
 //!
 //! Subcommands: `doctor`, `inspect`, `sections`, `imports`, `strings`,
-//! `disasm`, `note`, `notes`, `report`, `panel`, `mcp serve`.
+//! `disasm`, `note`, `notes`, `targets`, `report`, `panel`, `mcp serve`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use freverse_core::binary::{
-    MAX_INPUT_BYTES, analyze_file, imports_exports_view, read_file_bounded, sections_view,
+    MAX_INPUT_BYTES, TargetKind, analyze_file, imports_exports_view, read_file_bounded,
+    sections_view,
 };
 use freverse_core::external::{DisasmOptions, disasm_adapter, doctor_report};
-use freverse_core::ledger::{Ledger, NoteFilter, NoteInput, NoteKind};
+use freverse_core::ledger::{
+    Ledger, MAX_NOTE_LIMIT, NoteFilter, NoteInput, NoteKind, TargetFilter,
+};
 use freverse_core::panels::render_panel;
 use freverse_core::report::{ReportFormat, export_report};
 use freverse_core::strings::{extract_strings, parse_string_options};
@@ -35,6 +38,7 @@ COMMANDS:
     disasm <path>                  Run a bounded static disassembly adapter (objdump/radare2/rizin)
     note                           Record a note or hypothesis in the SQLite ledger
     notes                          List notes and hypotheses from the ledger
+    targets                        List deduplicated targets, optionally filtered by target kind
     report                         Export a deterministic Markdown or JSON report
     panel --panel <id>             Print a declarative fcode UI panel snapshot
     mcp serve                      Run the native stdio MCP server
@@ -67,6 +71,7 @@ fn main() -> ExitCode {
         "disasm" => cmd_disasm(rest),
         "note" => cmd_note(rest),
         "notes" => cmd_notes(rest),
+        "targets" => cmd_targets(rest),
         "report" => cmd_report(rest),
         "panel" => cmd_panel(rest),
         "mcp" => cmd_mcp(rest),
@@ -229,6 +234,7 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
     println!("mode: static-only (dynamic execution disabled)");
     println!("sha256: {}", report.sha256);
     println!("size: {} bytes", report.size);
+    println!("target kind: {}", report.target_kind.as_str());
     println!(
         "format: {} ({}) arch {} {} endian",
         report.format, report.kind, report.arch, report.endianness
@@ -677,6 +683,89 @@ fn cmd_notes(args: &[String]) -> Result<ExitCode, String> {
             target,
             entry.title,
             first_line
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// targets
+// ---------------------------------------------------------------------------
+
+fn cmd_targets(args: &[String]) -> Result<ExitCode, String> {
+    let mut json = false;
+    let mut kind = "all".to_string();
+    let mut limit = 100usize;
+    let mut ledger_arg = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--kind" => kind = value_after(args, &mut index, "--kind")?,
+            "--limit" => {
+                limit = parse_usize("--limit", &value_after(args, &mut index, "--limit")?)?
+            }
+            "--ledger" => {
+                ledger_arg = Some(PathBuf::from(value_after(args, &mut index, "--ledger")?))
+            }
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: freverse targets [--kind all|native|web_bundle|wasm|android|ios|unknown] [--limit <n>] [--ledger <path>] [--json]"
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            other => return Err(format!("unknown argument `{other}` for targets")),
+        }
+        index += 1;
+    }
+    if !(1..=MAX_NOTE_LIMIT).contains(&limit) {
+        return Err(format!("limit {limit} is outside 1..={MAX_NOTE_LIMIT}"));
+    }
+    let target_kind = if kind.trim().eq_ignore_ascii_case("all") {
+        None
+    } else {
+        Some(TargetKind::parse(&kind)?.as_str().to_string())
+    };
+    let ledger_path = default_ledger(ledger_arg);
+    let targets = if ledger_path.exists() {
+        let ledger = Ledger::open(&ledger_path).map_err(|error| error.to_string())?;
+        ledger
+            .list_targets(&TargetFilter {
+                target_kind,
+                limit: Some(limit),
+            })
+            .map_err(|error| error.to_string())?
+    } else {
+        Vec::new()
+    };
+    if json {
+        let mut rows = Vec::with_capacity(targets.len());
+        for target in targets {
+            let metadata = target.metadata().map_err(|error| error.to_string())?;
+            let mut value = serde_json::to_value(&target).map_err(|error| error.to_string())?;
+            if let serde_json::Value::Object(ref mut object) = value {
+                object.insert(
+                    "metadata".to_string(),
+                    serde_json::to_value(metadata).map_err(|error| error.to_string())?,
+                );
+            }
+            rows.push(value);
+        }
+        let count = rows.len();
+        print_json(&serde_json::json!({"targets": rows, "count": count}))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("{} targets", targets.len());
+    for target in &targets {
+        let short_sha = &target.sha256[..12.min(target.sha256.len())];
+        println!(
+            "{} [{}] {} ({}) analysis_count={} {}",
+            short_sha,
+            target.target_kind,
+            target.display_name(),
+            target.format,
+            target.analysis_count,
+            target.last_seen
         );
     }
     Ok(ExitCode::SUCCESS)

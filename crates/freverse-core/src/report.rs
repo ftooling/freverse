@@ -136,6 +136,7 @@ fn render_markdown(
     ));
     output.push_str(&format!("- SHA-256: `{}`\n", report.sha256));
     output.push_str(&format!("- Size: {} bytes\n", report.size));
+    output.push_str(&format!("- Target kind: {}\n", report.target_kind.as_str()));
     output.push_str(&format!(
         "- Format: {} ({}), {}, {} endian\n",
         report.format,
@@ -347,6 +348,7 @@ pub fn export_report(
                     "sha256": report.sha256,
                     "name": target.display_name(),
                     "size": report.size,
+                    "target_kind": report.target_kind,
                     "format": report.format,
                     "kind": report.kind,
                     "arch": report.arch,
@@ -358,11 +360,14 @@ pub fn export_report(
                     "packed_suspected": report.packed_suspected,
                     "packing_indicators": report.packing_indicators,
                     "mitigations": report.mitigations,
+                    "target_metadata": report.target_metadata,
+                    "provenance": report.provenance,
                     "analysis_count": target.analysis_count,
                     "first_seen": target.first_seen,
                     "last_seen": target.last_seen,
                     "functions_recorded": functions.len(),
                 },
+                "provenance": report.provenance,
                 "counts": {
                     "sections": report.sections.len(),
                     "imports": report.imports.len(),
@@ -440,6 +445,7 @@ mod tests {
         assert_eq!(first.content_sha256, sha256_hex(first.content.as_bytes()));
         assert!(first.content.contains(&target.sha256));
         assert!(first.content.contains("Static-only analysis"));
+        assert!(first.content.contains("Target kind: native"));
         assert!(first.content.contains("## Mitigations"));
         assert!(first.content.contains("## Sections"));
         assert!(first.content.contains("Observed \\| pipe"));
@@ -459,6 +465,10 @@ mod tests {
         assert_eq!(value["static_only"], true);
         assert_eq!(value["target"]["sha256"], target.sha256.as_str());
         assert_eq!(value["target"]["name"], "freverse-report-test");
+        assert_eq!(value["target"]["target_kind"], "native");
+        assert_eq!(value["target"]["target_metadata"]["target_kind"], "native");
+        assert_eq!(value["target"]["provenance"]["tool"], "freverse");
+        assert_eq!(value["provenance"]["adapter"], "freverse-core");
         assert!(
             value["sections"]
                 .as_array()

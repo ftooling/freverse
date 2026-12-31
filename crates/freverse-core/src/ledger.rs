@@ -15,10 +15,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::binary::BinaryReport;
+use crate::binary::{BinaryReport, TargetMetadata, UnknownMetadata};
 
 /// Ledger schema version.
-pub const LEDGER_SCHEMA_VERSION: u32 = 1;
+pub const LEDGER_SCHEMA_VERSION: u32 = 2;
 /// Maximum note/hypothesis title characters.
 pub const MAX_NOTE_TITLE_CHARS: usize = 200;
 /// Maximum note/hypothesis body bytes.
@@ -135,6 +135,15 @@ pub struct NoteFilter {
     pub limit: Option<usize>,
 }
 
+/// Filter for listing targets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetFilter {
+    /// Filter by normalized target kind (`native`, `web_bundle`, `wasm`, `android`, `ios`, `unknown`).
+    pub target_kind: Option<String>,
+    /// Maximum entries returned (default 100, cap 1000).
+    pub limit: Option<usize>,
+}
+
 /// Recorded function/symbol row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionRecord {
@@ -169,13 +178,19 @@ pub struct TargetRecord {
     pub entry_point: Option<u64>,
     /// Packer heuristic result.
     pub packed_suspected: bool,
+    /// Normalized target kind.
+    #[serde(default)]
+    pub target_kind: String,
     /// File name hint.
     pub name: Option<String>,
     /// Path hint.
     pub path_hint: Option<String>,
-    /// Serialized [`BinaryReport`].
+    /// Serialized [`BinaryReport`] (full normalized envelope).
     #[serde(skip_serializing)]
     pub summary_json: String,
+    /// Serialized normalized artifact metadata JSON.
+    #[serde(default, skip_serializing)]
+    pub metadata_json: String,
     /// First analysis timestamp.
     pub first_seen: String,
     /// Latest analysis timestamp.
@@ -206,7 +221,19 @@ impl TargetRecord {
     ///
     /// Returns [`LedgerError::Json`] when the stored summary is corrupt.
     pub fn report(&self) -> Result<BinaryReport, LedgerError> {
-        serde_json::from_str(&self.summary_json)
+        let mut report: BinaryReport = serde_json::from_str(&self.summary_json)
+            .map_err(|error| LedgerError::Json(error.to_string()))?;
+        report.target_metadata = report.normalized_metadata();
+        Ok(report)
+    }
+
+    /// Parse the stored normalized target metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError::Json`] when the stored metadata is corrupt.
+    pub fn metadata(&self) -> Result<crate::binary::TargetMetadata, LedgerError> {
+        serde_json::from_str(&self.metadata_json)
             .map_err(|error| LedgerError::Json(error.to_string()))
     }
 }
@@ -253,7 +280,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
-INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '1');
+INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '2');
 CREATE TABLE IF NOT EXISTS targets (
   sha256 TEXT PRIMARY KEY,
   size INTEGER NOT NULL,
@@ -265,6 +292,8 @@ CREATE TABLE IF NOT EXISTS targets (
   name TEXT,
   path_hint TEXT,
   summary_json TEXT NOT NULL,
+  target_kind TEXT NOT NULL DEFAULT 'native',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
   analysis_count INTEGER NOT NULL,
@@ -301,6 +330,95 @@ CREATE INDEX IF NOT EXISTS idx_functions_target ON functions(target_sha256);
 CREATE INDEX IF NOT EXISTS idx_notes_target ON notes(target_sha256);
 CREATE INDEX IF NOT EXISTS idx_hypotheses_target ON hypotheses(target_sha256);
 ";
+
+fn fallback_metadata_json(reason: String) -> String {
+    let metadata = TargetMetadata::Unknown(UnknownMetadata {
+        reason: Some(reason),
+    });
+    serde_json::to_string(&metadata).unwrap_or_else(|_| r#"{"target_kind":"unknown"}"#.to_string())
+}
+
+/// Forward-compatible migration from ledger schema v1 to v2.
+///
+/// Existing SQLite databases keep their SHA-256 deduplicated rows; new columns
+/// are added in place with native defaults and normalized metadata derived
+/// from the stored v1 `summary_json` where possible. Unsupported schema
+/// versions fail closed so the transaction rolls back without relabeling.
+fn migrate_schema(tx: &rusqlite::Transaction<'_>) -> Result<(), LedgerError> {
+    let version: String = tx.query_row(
+        "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+        [],
+        |row| row.get(0),
+    )?;
+    let upgrade_from_v1 = match version.as_str() {
+        "1" => true,
+        version if version == LEDGER_SCHEMA_VERSION.to_string() => false,
+        other => {
+            return Err(LedgerError::Invalid(format!(
+                "unsupported ledger schema version `{other}`"
+            )));
+        }
+    };
+    let columns: BTreeSet<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(targets)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut names = BTreeSet::new();
+        for row in rows {
+            names.insert(row?);
+        }
+        names
+    };
+    if !columns.contains("target_kind") {
+        tx.execute_batch(
+            "ALTER TABLE targets ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'native';",
+        )?;
+    }
+    if !columns.contains("metadata_json") {
+        tx.execute_batch(
+            "ALTER TABLE targets ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';",
+        )?;
+    }
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_targets_kind ON targets(target_kind);")?;
+    // Backfill metadata_json for legacy rows that still have the empty default.
+    let legacy: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT sha256, summary_json FROM targets WHERE metadata_json = '{}' OR metadata_json = ''",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    for (sha256, summary_json) in legacy {
+        let metadata = match serde_json::from_str::<BinaryReport>(&summary_json) {
+            Ok(report) => match serde_json::to_string(&report.normalized_metadata()) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    fallback_metadata_json(format!("could not serialize legacy metadata: {error}"))
+                }
+            },
+            Err(error) => {
+                fallback_metadata_json(format!("unreadable legacy summary_json: {error}"))
+            }
+        };
+        tx.execute(
+            "UPDATE targets SET metadata_json = ?2 WHERE sha256 = ?1",
+            params![sha256, metadata],
+        )?;
+    }
+    if upgrade_from_v1 {
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![LEDGER_SCHEMA_VERSION.to_string()],
+        )?;
+    }
+    Ok(())
+}
 
 fn normalize_sha256(raw: Option<&str>) -> Result<Option<String>, LedgerError> {
     match raw {
@@ -346,6 +464,13 @@ fn from_i64(value: Option<i64>) -> Option<u64> {
 }
 
 fn row_to_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<TargetRecord> {
+    // Support both schema v1 (13 columns, no target_kind/metadata_json)
+    // and schema v2 (15 columns). Callers select the v2 column set;
+    // migrate_v1_to_v2 ensures columns exist.
+    let target_kind: String = row
+        .get::<_, Option<String>>(13)?
+        .unwrap_or_else(|| "native".to_string());
+    let metadata_json: String = row.get::<_, Option<String>>(14)?.unwrap_or_default();
     Ok(TargetRecord {
         sha256: row.get(0)?,
         size: row.get::<_, i64>(1)? as u64,
@@ -354,9 +479,11 @@ fn row_to_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<TargetRecord> {
         endianness: row.get(4)?,
         entry_point: from_i64(row.get(5)?),
         packed_suspected: row.get::<_, i64>(6)? != 0,
+        target_kind,
         name: row.get(7)?,
         path_hint: row.get(8)?,
         summary_json: row.get(9)?,
+        metadata_json,
         first_seen: row.get(10)?,
         last_seen: row.get(11)?,
         analysis_count: row.get::<_, i64>(12)? as u64,
@@ -387,6 +514,7 @@ impl Ledger {
         connection.execute_batch("PRAGMA synchronous = NORMAL;")?;
         let tx = connection.unchecked_transaction()?;
         tx.execute_batch(SCHEMA)?;
+        migrate_schema(&tx)?;
         tx.commit()?;
         Ok(Self {
             connection,
@@ -401,7 +529,10 @@ impl Ledger {
     /// Returns [`LedgerError`] when the schema cannot be applied.
     pub fn open_in_memory() -> Result<Self, LedgerError> {
         let connection = Connection::open_in_memory()?;
-        connection.execute_batch(SCHEMA)?;
+        let tx = connection.unchecked_transaction()?;
+        tx.execute_batch(SCHEMA)?;
+        migrate_schema(&tx)?;
+        tx.commit()?;
         Ok(Self {
             connection,
             sqlite_path: PathBuf::from(":memory:"),
@@ -427,6 +558,9 @@ impl Ledger {
     ) -> Result<TargetUpsert, LedgerError> {
         let summary_json =
             serde_json::to_string(report).map_err(|error| LedgerError::Json(error.to_string()))?;
+        let metadata_json = serde_json::to_string(&report.target_metadata)
+            .map_err(|error| LedgerError::Json(error.to_string()))?;
+        let target_kind = report.target_kind.as_str().to_string();
         let now = jiff::Timestamp::now().to_string();
         let transaction = self
             .connection
@@ -449,7 +583,8 @@ impl Ledger {
                 transaction.execute(
                     "UPDATE targets SET size=?2, format=?3, arch=?4, endianness=?5, entry_point=?6,
                      packed_suspected=?7, name=COALESCE(?8, name), path_hint=COALESCE(?9, path_hint),
-                     summary_json=?10, last_seen=?11, analysis_count=?12, last_order=?13
+                     summary_json=?10, target_kind=?11, metadata_json=?12, last_seen=?13,
+                     analysis_count=?14, last_order=?15
                      WHERE sha256=?1",
                     params![
                         report.sha256,
@@ -462,6 +597,8 @@ impl Ledger {
                         name,
                         path_hint,
                         summary_json,
+                        target_kind,
+                        metadata_json,
                         now,
                         count as i64,
                         last_order,
@@ -472,9 +609,9 @@ impl Ledger {
             None => {
                 transaction.execute(
                     "INSERT INTO targets (sha256, size, format, arch, endianness, entry_point,
-                     packed_suspected, name, path_hint, summary_json, first_seen, last_seen,
-                     analysis_count, last_order)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,1,?12)",
+                     packed_suspected, name, path_hint, summary_json, target_kind, metadata_json,
+                     first_seen, last_seen, analysis_count, last_order)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,1,?14)",
                     params![
                         report.sha256,
                         report.size as i64,
@@ -486,6 +623,8 @@ impl Ledger {
                         name,
                         path_hint,
                         summary_json,
+                        target_kind,
+                        metadata_json,
                         now,
                         last_order,
                     ],
@@ -546,6 +685,9 @@ impl Ledger {
         })
     }
 
+    const TARGET_COLUMNS: &'static str = "sha256, size, format, arch, endianness, entry_point, packed_suspected, name, \
+         path_hint, summary_json, first_seen, last_seen, analysis_count, target_kind, metadata_json";
+
     /// Fetch a target by SHA-256.
     ///
     /// # Errors
@@ -554,14 +696,12 @@ impl Ledger {
     pub fn get_target(&self, sha256: &str) -> Result<Option<TargetRecord>, LedgerError> {
         let normalized = normalize_sha256(Some(sha256))?
             .ok_or_else(|| LedgerError::Invalid("missing sha256".to_string()))?;
+        let sql = format!(
+            "SELECT {} FROM targets WHERE sha256 = ?1",
+            Self::TARGET_COLUMNS
+        );
         self.connection
-            .query_row(
-                "SELECT sha256, size, format, arch, endianness, entry_point, packed_suspected, name,
-                 path_hint, summary_json, first_seen, last_seen, analysis_count
-                 FROM targets WHERE sha256 = ?1",
-                params![normalized],
-                row_to_target,
-            )
+            .query_row(&sql, params![normalized], row_to_target)
             .optional()
             .map_err(LedgerError::from)
     }
@@ -572,16 +712,75 @@ impl Ledger {
     ///
     /// Returns [`LedgerError`] on query failures.
     pub fn latest_target(&self) -> Result<Option<TargetRecord>, LedgerError> {
+        let sql = format!(
+            "SELECT {} FROM targets ORDER BY last_order DESC LIMIT 1",
+            Self::TARGET_COLUMNS
+        );
         self.connection
-            .query_row(
-                "SELECT sha256, size, format, arch, endianness, entry_point, packed_suspected, name,
-                 path_hint, summary_json, first_seen, last_seen, analysis_count
-                 FROM targets ORDER BY last_order DESC LIMIT 1",
-                [],
-                row_to_target,
-            )
+            .query_row(&sql, [], row_to_target)
             .optional()
             .map_err(LedgerError::from)
+    }
+
+    /// List stored targets, optionally filtered by normalized target kind.
+    ///
+    /// Results are newest-first. `kind` accepts the same names as
+    /// [`crate::binary::TargetKind::parse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError`] on validation or query failures.
+    pub fn list_targets(&self, filter: &TargetFilter) -> Result<Vec<TargetRecord>, LedgerError> {
+        let limit = filter.limit.unwrap_or(DEFAULT_NOTE_LIMIT);
+        if !(1..=MAX_NOTE_LIMIT).contains(&limit) {
+            return Err(LedgerError::Invalid(format!(
+                "limit {limit} is outside 1..={MAX_NOTE_LIMIT}"
+            )));
+        }
+        let kind = match filter.target_kind.as_deref() {
+            Some(raw) => Some(crate::binary::TargetKind::parse(raw).map_err(LedgerError::Invalid)?),
+            None => None,
+        };
+        if let Some(kind) = kind {
+            let sql = format!(
+                "SELECT {} FROM targets WHERE target_kind = ?1 ORDER BY last_order DESC LIMIT ?2",
+                Self::TARGET_COLUMNS
+            );
+            let mut statement = self.connection.prepare(&sql)?;
+            let rows = statement.query_map(params![kind.as_str(), limit as i64], row_to_target)?;
+            let mut targets = Vec::new();
+            for row in rows {
+                targets.push(row?);
+            }
+            return Ok(targets);
+        }
+        let sql = format!(
+            "SELECT {} FROM targets ORDER BY last_order DESC LIMIT ?1",
+            Self::TARGET_COLUMNS
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows = statement.query_map(params![limit as i64], row_to_target)?;
+        let mut targets = Vec::new();
+        for row in rows {
+            targets.push(row?);
+        }
+        Ok(targets)
+    }
+
+    /// List targets filtered by normalized target kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError`] on validation or query failures.
+    pub fn list_targets_by_kind(
+        &self,
+        kind: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<TargetRecord>, LedgerError> {
+        self.list_targets(&TargetFilter {
+            target_kind: Some(kind.to_string()),
+            limit,
+        })
     }
 
     /// List stored functions/symbols for one target.
@@ -790,11 +989,24 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binary::analyze_file;
+    use crate::binary::{
+        AndroidMetadata, IosMetadata, NativeMetadata, TargetKind, TargetMetadata, UnknownMetadata,
+        WasmMetadata, WebBundleMetadata, analyze_file,
+    };
 
     fn sample_report() -> BinaryReport {
         let path = std::env::current_exe().expect("current exe");
         analyze_file(&path).expect("elf")
+    }
+
+    fn v1_summary_json(report: &BinaryReport) -> String {
+        let mut value = serde_json::to_value(report).expect("report value");
+        let object = value.as_object_mut().expect("report object");
+        object.insert("schema_version".to_string(), serde_json::json!(1));
+        object.remove("target_kind");
+        object.remove("target_metadata");
+        object.remove("provenance");
+        serde_json::to_string(&value).expect("legacy summary")
     }
 
     #[test]
@@ -912,6 +1124,406 @@ mod tests {
         assert!(bad_limit.is_err());
         let bad_kind = NoteKind::parse("rumor");
         assert!(bad_kind.is_err());
+    }
+
+    fn create_v1_schema(connection: &Connection, version: &str) {
+        connection
+            .execute_batch(
+                "
+CREATE TABLE schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE targets (
+  sha256 TEXT PRIMARY KEY,
+  size INTEGER NOT NULL,
+  format TEXT NOT NULL,
+  arch TEXT NOT NULL,
+  endianness TEXT NOT NULL,
+  entry_point INTEGER,
+  packed_suspected INTEGER NOT NULL,
+  name TEXT,
+  path_hint TEXT,
+  summary_json TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  analysis_count INTEGER NOT NULL,
+  last_order INTEGER NOT NULL
+);
+",
+            )
+            .expect("v1 schema");
+        connection
+            .execute(
+                "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
+                params![version],
+            )
+            .expect("schema version");
+    }
+
+    fn insert_v1_target(
+        connection: &Connection,
+        report: &BinaryReport,
+        summary_json: &str,
+        last_order: i64,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO targets (sha256, size, format, arch, endianness, entry_point,
+                 packed_suspected, name, path_hint, summary_json, first_seen, last_seen,
+                 analysis_count, last_order)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,1,?12)",
+                params![
+                    report.sha256,
+                    report.size as i64,
+                    report.format,
+                    report.arch,
+                    report.endianness,
+                    to_i64(report.entry_point),
+                    i64::from(report.packed_suspected),
+                    "legacy-bin",
+                    "/tmp/legacy-bin",
+                    summary_json,
+                    "2026-01-01T00:00:00Z",
+                    last_order,
+                ],
+            )
+            .expect("insert v1 target");
+    }
+
+    #[test]
+    fn legacy_v1_ledger_migrates_and_stays_backward_compatible() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ledger.sqlite");
+        let mut report = sample_report();
+        report.interpreter = Some("/lib64/ld-linux-x86-64.so.2".to_string());
+        report.soname = Some("liblegacy.so".to_string());
+        report.needed_libraries = vec!["libc.so.6".to_string(), "libm.so.6".to_string()];
+        report.image_base = Some(0x400000);
+        report.entry_point = Some(0x401234);
+        let expected_metadata = TargetMetadata::Native(NativeMetadata {
+            interpreter: report.interpreter.clone(),
+            soname: report.soname.clone(),
+            needed_libraries: report.needed_libraries.clone(),
+            image_base: report.image_base,
+            entry_point: report.entry_point,
+        });
+        report.target_metadata = expected_metadata.clone();
+        let summary_json = v1_summary_json(&report);
+        {
+            let connection = Connection::open(&db).expect("raw open");
+            connection
+                .execute_batch(
+                    "
+CREATE TABLE schema_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');
+CREATE TABLE targets (
+  sha256 TEXT PRIMARY KEY,
+  size INTEGER NOT NULL,
+  format TEXT NOT NULL,
+  arch TEXT NOT NULL,
+  endianness TEXT NOT NULL,
+  entry_point INTEGER,
+  packed_suspected INTEGER NOT NULL,
+  name TEXT,
+  path_hint TEXT,
+  summary_json TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  analysis_count INTEGER NOT NULL,
+  last_order INTEGER NOT NULL
+);
+",
+                )
+                .expect("v1 schema");
+            connection
+                .execute(
+                    "INSERT INTO targets (sha256, size, format, arch, endianness, entry_point,
+                     packed_suspected, name, path_hint, summary_json, first_seen, last_seen,
+                     analysis_count, last_order)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11,1,1)",
+                    params![
+                        report.sha256,
+                        report.size as i64,
+                        report.format,
+                        report.arch,
+                        report.endianness,
+                        to_i64(report.entry_point),
+                        i64::from(report.packed_suspected),
+                        "legacy-bin",
+                        "/tmp/legacy-bin",
+                        summary_json,
+                        "2026-01-01T00:00:00Z",
+                    ],
+                )
+                .expect("insert v1 target");
+        }
+
+        let mut ledger = Ledger::open(&db).expect("migrate ledger");
+        let version: String = ledger
+            .connection
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+        assert_eq!(version, LEDGER_SCHEMA_VERSION.to_string());
+        let columns: BTreeSet<String> = {
+            let mut stmt = ledger
+                .connection
+                .prepare("PRAGMA table_info(targets)")
+                .expect("pragma");
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("columns");
+            let mut names = BTreeSet::new();
+            for row in rows {
+                names.insert(row.expect("column"));
+            }
+            names
+        };
+        assert!(columns.contains("target_kind"));
+        assert!(columns.contains("metadata_json"));
+        let index_count: i64 = ledger
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_targets_kind'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index");
+        assert_eq!(index_count, 1);
+
+        let stored = ledger
+            .get_target(&report.sha256)
+            .expect("query")
+            .expect("legacy target");
+        assert_eq!(stored.target_kind, "native");
+        assert_eq!(stored.name.as_deref(), Some("legacy-bin"));
+        assert_eq!(stored.analysis_count, 1);
+        assert_ne!(stored.metadata_json, "{}");
+        assert_eq!(stored.metadata().expect("metadata"), expected_metadata);
+        let parsed = stored.report().expect("legacy report parses");
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.target_kind, TargetKind::Native);
+        assert_eq!(parsed.target_metadata, expected_metadata);
+        assert_eq!(parsed.sha256, report.sha256);
+
+        let native_targets = ledger
+            .list_targets_by_kind("native", None)
+            .expect("native targets");
+        assert_eq!(native_targets.len(), 1);
+        let wasm_targets = ledger
+            .list_targets_by_kind("wasm", None)
+            .expect("wasm targets");
+        assert!(wasm_targets.is_empty());
+
+        let updated = ledger
+            .record_target(&report, Some("legacy-bin"), Some("/tmp/legacy-bin"))
+            .expect("re-record legacy target");
+        assert!(!updated.created);
+        assert_eq!(updated.analysis_count, 2);
+        assert_eq!(ledger.counts().expect("counts").targets, 1);
+        let migrated_report = ledger
+            .get_target(&report.sha256)
+            .expect("query")
+            .expect("target")
+            .report()
+            .expect("migrated report");
+        assert_eq!(migrated_report.schema_version, 2);
+        assert_eq!(migrated_report.target_kind, TargetKind::Native);
+        assert_eq!(migrated_report.target_metadata, expected_metadata);
+    }
+
+    #[test]
+    fn legacy_v1_unreadable_summary_gets_tagged_metadata_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ledger.sqlite");
+        let report = sample_report();
+        let corrupt_sha = "a".repeat(64);
+        {
+            let connection = Connection::open(&db).expect("raw open");
+            create_v1_schema(&connection, "1");
+            insert_v1_target(&connection, &report, &v1_summary_json(&report), 1);
+            let mut corrupt = report.clone();
+            corrupt.sha256 = corrupt_sha.clone();
+            insert_v1_target(&connection, &corrupt, "{not valid json", 2);
+        }
+
+        let ledger = Ledger::open(&db).expect("migrate ledger");
+        let listed = ledger
+            .list_targets(&TargetFilter::default())
+            .expect("list targets");
+        assert_eq!(listed.len(), 2);
+
+        let healthy = ledger
+            .get_target(&report.sha256)
+            .expect("query healthy")
+            .expect("healthy target");
+        assert!(matches!(
+            healthy.metadata().expect("healthy metadata"),
+            TargetMetadata::Native(_)
+        ));
+
+        let corrupt = ledger
+            .get_target(&corrupt_sha)
+            .expect("query corrupt")
+            .expect("corrupt target");
+        assert_ne!(corrupt.metadata_json, "{}");
+        match corrupt.metadata().expect("fallback metadata") {
+            TargetMetadata::Unknown(unknown) => {
+                let reason = unknown.reason.expect("fallback diagnostic");
+                assert!(reason.contains("summary_json"), "{reason}");
+            }
+            other => panic!("unexpected fallback metadata: {other:?}"),
+        }
+        assert!(corrupt.report().is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_versions_without_relabeling() {
+        for version in ["99", "invalid"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = dir.path().join("ledger.sqlite");
+            {
+                let connection = Connection::open(&db).expect("raw open");
+                create_v1_schema(&connection, version);
+            }
+            let error = Ledger::open(&db).expect_err("unsupported version must fail");
+            assert!(matches!(error, LedgerError::Invalid(_)), "{error}");
+
+            let connection = Connection::open(&db).expect("raw reopen");
+            let stored: String = connection
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("schema version");
+            assert_eq!(stored, version);
+            let mut statement = connection
+                .prepare("PRAGMA table_info(targets)")
+                .expect("pragma");
+            let columns: BTreeSet<String> = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("columns")
+                .map(|row| row.expect("column"))
+                .collect();
+            assert!(!columns.contains("target_kind"));
+            assert!(!columns.contains("metadata_json"));
+        }
+    }
+
+    #[test]
+    fn deduplicates_and_filters_targets_by_kind() {
+        let mut ledger = Ledger::open_in_memory().expect("memory");
+        let base = sample_report();
+        let kinds = [
+            TargetKind::Native,
+            TargetKind::WebBundle,
+            TargetKind::Wasm,
+            TargetKind::Android,
+            TargetKind::Ios,
+            TargetKind::Unknown,
+        ];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let mut report = base.clone();
+            report.sha256 = format!("{:02x}", index + 1).repeat(32);
+            report.target_kind = kind;
+            report.target_metadata = match kind {
+                TargetKind::Native => TargetMetadata::Native(NativeMetadata {
+                    entry_point: Some(0x401000),
+                    ..NativeMetadata::default()
+                }),
+                TargetKind::WebBundle => TargetMetadata::WebBundle(WebBundleMetadata {
+                    bundle_kind: Some("spa".to_string()),
+                    entrypoints: vec!["index.js".to_string()],
+                    ..WebBundleMetadata::default()
+                }),
+                TargetKind::Wasm => TargetMetadata::Wasm(WasmMetadata {
+                    export_names: vec!["main".to_string()],
+                    ..WasmMetadata::default()
+                }),
+                TargetKind::Android => TargetMetadata::Android(AndroidMetadata {
+                    package: Some("dev.freverse.app".to_string()),
+                    ..AndroidMetadata::default()
+                }),
+                TargetKind::Ios => TargetMetadata::Ios(IosMetadata {
+                    bundle_id: Some("dev.freverse.ios".to_string()),
+                    ..IosMetadata::default()
+                }),
+                TargetKind::Unknown => TargetMetadata::Unknown(UnknownMetadata {
+                    reason: Some("unsupported".to_string()),
+                }),
+            };
+            let upsert = ledger
+                .record_target(&report, Some(kind.as_str()), None)
+                .expect("record kind");
+            assert!(upsert.created);
+            // Re-recording the same SHA-256 must update in place, never duplicate.
+            let again = ledger
+                .record_target(&report, Some(kind.as_str()), None)
+                .expect("dedupe kind");
+            assert!(!again.created);
+            assert_eq!(again.analysis_count, 2);
+        }
+        let counts = ledger.counts().expect("counts");
+        assert_eq!(counts.targets, 6);
+        assert_eq!(
+            ledger
+                .list_targets(&TargetFilter::default())
+                .expect("all")
+                .len(),
+            6
+        );
+        for (index, kind) in [
+            TargetKind::Native,
+            TargetKind::WebBundle,
+            TargetKind::Wasm,
+            TargetKind::Android,
+            TargetKind::Ios,
+            TargetKind::Unknown,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expected_sha = format!("{:02x}", index + 1).repeat(32);
+            let filtered = ledger
+                .list_targets(&TargetFilter {
+                    target_kind: Some(kind.as_str().to_string()),
+                    limit: Some(10),
+                })
+                .expect("filtered targets");
+            assert_eq!(filtered.len(), 1, "{kind:?}");
+            assert_eq!(filtered[0].sha256, expected_sha);
+            assert_eq!(filtered[0].target_kind, kind.as_str());
+            assert_eq!(filtered[0].analysis_count, 2);
+            assert_eq!(
+                filtered[0].metadata().expect("metadata").kind(),
+                kind,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            ledger
+                .list_targets_by_kind("apk", Some(10))
+                .expect("alias filter")
+                .len(),
+            1
+        );
+        assert!(ledger.list_targets_by_kind("firmware", None).is_err());
+        assert!(
+            ledger
+                .list_targets(&TargetFilter {
+                    target_kind: None,
+                    limit: Some(0),
+                })
+                .is_err()
+        );
     }
 
     #[test]
